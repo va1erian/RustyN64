@@ -697,14 +697,29 @@ impl System {
         let mut rcp = Self::next_edge_after(self.master_ticks, self.phases.rcp, RCP_DIVIDER);
         let mut done = 0u64;
         while done < pairs {
-            let end = self.master_ticks + PAIR_TICKS;
+            // **The quiet jump.** Most of an idle stretch has nothing for the RCP to do
+            // either: its processors are halted, and the AI and the VI wait for the next
+            // sample and the next half-line. All pairs that end before the first of those
+            // are one step here, whose last RCP edge is still executed, so that the
+            // chips have the time they would have.
+            let quiet = self
+                .bus
+                .rcp_quiet_until()
+                .saturating_sub(self.master_ticks + 1);
+            let jump = (quiet / PAIR_TICKS).clamp(1, pairs - done);
+            let end = self.master_ticks + jump * PAIR_TICKS;
+            if jump > 1 {
+                let left_out = (end - rcp) / RCP_DIVIDER;
+                self.bus.charge_quiet_rcp_steps(left_out);
+                rcp += left_out * RCP_DIVIDER;
+            }
             while rcp <= end {
                 self.master_ticks = rcp;
                 self.step_rcp();
                 rcp = Self::next_edge_after(rcp, self.phases.rcp, RCP_DIVIDER);
             }
             self.master_ticks = end;
-            done += 1;
+            done += jump;
             // Tested after the RCP has run, because the RCP is the only thing
             // that can raise either. The boundary at `end` is then handed back to
             // the caller unconsumed.

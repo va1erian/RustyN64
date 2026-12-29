@@ -1912,6 +1912,15 @@ impl Rdp {
             || self.cmd_current >= self.cmd_end
     }
 
+    /// Whether a step changes nothing, and none after it will either until a register
+    /// is written: [`Rdp::tick_without_bus`]'s early-outs without the stall, which
+    /// burns down. Lets a scheduler leave such steps out.
+    #[must_use]
+    pub const fn is_waiting(&self) -> bool {
+        self.status & (DP_STATUS_FREEZE | DP_STATUS_XBUS) != 0
+            || (self.stall == 0 && self.cmd_current >= self.cmd_end)
+    }
+
     /// The part of a step that needs **no bus access**, returning `None` when it
     /// finished the step on its own and `Some(NeedsBus)` when work remains.
     ///

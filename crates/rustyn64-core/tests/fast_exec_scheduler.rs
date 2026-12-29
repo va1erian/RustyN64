@@ -10,8 +10,9 @@
 
 #![cfg(feature = "fast-exec")]
 
+use rustyn64_core::cpu::Bus as _;
 use rustyn64_core::scheduler::{CPU_DIVIDER, RCP_DIVIDER, System};
-use rustyn64_core::vi::{VI_H_TOTAL, VI_V_CURRENT, VI_V_TOTAL};
+use rustyn64_core::vi::{VI_CTRL, VI_H_TOTAL, VI_V_CURRENT, VI_V_INTR, VI_V_TOTAL};
 
 /// A seed with no special structure; the phase alignment it derives is what makes
 /// the RCP-edge arithmetic below a real test rather than one aligned case.
@@ -170,6 +171,85 @@ fn both_modes_honor_the_same_target_contract() {
         fast.master_ticks() >= TARGET,
         "the fast path reaches the target (and may pass it, by design)"
     );
+}
+
+/// **A quiet jump leaves the machine as every step would.**
+///
+/// A machine that is parked in an idle loop while it plays sound and scans pictures is
+/// run twice: at once, so that the idle batch jumps from event to event, and in calls of
+/// one idle pair each, which leave no room to jump. The whole serialized state has to be
+/// the same, down to the tick at which the interrupt of the scan arrives.
+///
+/// Mutation check: jumping two pairs further, past the event, or not charging the steps
+/// that were left out, turns this red.
+#[test]
+fn a_quiet_jump_leaves_the_machine_as_every_step_would() {
+    /// One idle pair, `BEQ $0, $0, -1` and its delay slot.
+    const PAIR: u64 = 2 * CPU_DIVIDER;
+    /// Ten milliseconds: hundreds of samples and half-lines.
+    const PAIRS: u64 = 468_750;
+
+    for seed in 0..3 {
+        let mut at_once = parked(seed);
+        let mut by_pairs = parked(seed);
+        let target = at_once.master_ticks() + PAIRS * PAIR;
+        let _ = at_once.run_until_exec(target);
+        while by_pairs.master_ticks() < target {
+            let _ = by_pairs.run_until_exec(by_pairs.master_ticks() + PAIR);
+        }
+        assert_ne!(at_once.bus.vi.read(VI_V_CURRENT), 0, "the scan never moved");
+        assert_ne!(at_once.cpu.regs.read(26), 0, "nothing interrupted");
+        assert_eq!(
+            at_once.bus.rcp_steps_for_test(),
+            by_pairs.bus.rcp_steps_for_test()
+        );
+        let [once, pairs] = [&mut at_once, &mut by_pairs].map(|sys| {
+            // Both execute the loop itself last.
+            let _ = sys.run_until_exec(sys.master_ticks() + 1);
+            let heard = sys.bus.drain_audio_samples();
+            assert!(heard.len() > 300, "only {} samples", heard.len());
+            (heard, bincode::serialize(sys).expect("a save-state"))
+        });
+        assert!(once == pairs, "seed {seed}: the states differ");
+    }
+}
+
+/// A machine in an idle loop, with a scan and a sound under way. When the scan is where it
+/// interrupts, the machine keeps `Count` in a register and goes into another idle loop.
+fn parked(seed: u64) -> System {
+    const START: [u32; 5] = [
+        0x3C08_3400, // LUI   $t0, 0x3400
+        0x3508_0401, // ORI   $t0, $t0, 0x0401: `Status` with `IE` and `IM2`
+        0x4088_6000, // MTC0  $t0, Status
+        0x1000_FFFF, // BEQ   $0, $0, -1
+        0,
+    ];
+    const INTERRUPTED: [u32; 3] = [
+        0x401A_4800, // MFC0  $k0, Count
+        0x1000_FFFF,
+        0,
+    ];
+    const MI_MASK: u32 = 0x0430_000C;
+    const SHOW_VI: u32 = 0x80;
+
+    let mut sys = System::new(seed);
+    for (address, code) in [(0x100, &START[..]), (0x180, &INTERRUPTED)] {
+        for (at, word) in (address..).step_by(4).zip(code) {
+            sys.bus.write_u32(at, *word);
+        }
+    }
+    sys.bus.write_u32(MI_MASK, SHOW_VI);
+    sys.cpu.pc = 0xFFFF_FFFF_8000_0100;
+    sys.bus.vi.write(VI_CTRL, 2);
+    sys.bus.vi.write(VI_V_INTR, 200);
+    sys.bus.vi.write(VI_V_TOTAL, 524);
+    sys.bus.vi.write(VI_H_TOTAL, 0x0000_0C15);
+    // `AI_DRAM_ADDR`, `AI_CONTROL`, `AI_DACRATE`, `AI_BITRATE` and `AI_LENGTH`.
+    for (register, value) in [(0, 0x1000), (2, 1), (4, 1521), (5, 15), (1, 0x1000)] {
+        let _ = sys.bus.audio.write_reg(register, value);
+    }
+    let _ = sys.run_until_exec(sys.master_ticks() + 1_000);
+    sys
 }
 
 // **The halted-CPU branch is NOT tested here, and this records why rather than

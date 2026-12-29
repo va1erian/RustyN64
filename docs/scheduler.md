@@ -362,6 +362,13 @@ Three consequences worth knowing before reading the code:
 
 Measured **1.53x** on a real frame (`docs/performance.md`).
 
+**The quiet jump.** While the CPU is parked in a recognized idle loop, the RCP steps are
+mostly empty as well: with the RSP halted, the RDP without commands and no PI write in
+flight, a step only adds up time until the next audio sample or half-line
+(`Bus::rcp_quiet_until`). The idle batch goes there at once. It is exact, not a relaxation:
+the last edge of the stretch is executed as always, and the steps that were left out are
+charged to the step counter.
+
 This is **`fast-exec` policy, not a hardware claim.** The VR4300 has one timeline,
 so the hardware has no opinion about how two emulated modes should be compared;
 there is no manual section to cite, and citing one would make a policy read as a

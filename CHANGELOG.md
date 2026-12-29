@@ -12,6 +12,11 @@ All notable changes to RustyN64 are documented here. The format is based on
   with the code `ED`, as libdragon's `ed64romconfig` writes it: EEPROM, SRAM and FlashRAM.
   No header said so before, and `Cart::load` gave every game none.
 
+- **`fast-exec` leaves out the RCP steps of an idle machine that would do nothing.** While
+  the CPU is parked in an idle loop, the RSP is halted and the RDP has no commands, the
+  scheduler goes on to the next audio sample or half-line at once. The state is the same as
+  with every step (`a_quiet_jump_leaves_the_machine_as_every_step_would`).
+
 ### Fixed
 
 - **Opaque pixels had no fog, and nothing without a depth was ever blended.** The blender

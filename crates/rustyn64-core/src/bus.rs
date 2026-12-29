@@ -705,6 +705,26 @@ impl Bus {
         self.rcp_steps = self.rcp_steps.wrapping_add(1);
     }
 
+    /// The master tick before which no RCP step has anything to do, or 0 if the next
+    /// one may have: a processor of the RCP runs, or a PI write is in flight.
+    ///
+    /// Only the clock reaches that tick. Whoever writes a register before then has to
+    /// ask again, which is why only the idle batch uses this: no instruction runs there.
+    #[cfg(feature = "fast-exec")]
+    pub(crate) fn rcp_quiet_until(&self) -> u64 {
+        if self.rsp.sp.halted() && self.rdp.is_waiting() && !self.pi_io_busy() {
+            self.audio.next_due().min(self.vi.next_halfline())
+        } else {
+            0
+        }
+    }
+
+    /// Charge RCP steps that are left out because the chips would do nothing in them.
+    #[cfg(feature = "fast-exec")]
+    pub(crate) const fn charge_quiet_rcp_steps(&mut self, steps: u64) {
+        self.rcp_steps = self.rcp_steps.wrapping_add(steps);
+    }
+
     /// Step the RDP against this bus's narrow [`VideoBus`] view (split-borrow).
     ///
     /// The `take` is how the RDP borrows its owner, and it is not free — it reads the
