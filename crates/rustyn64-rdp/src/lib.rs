@@ -256,8 +256,9 @@ const fn row_start(scan: i32, diff: i32, dx: i32, major_x: i64) -> i32 {
 /// coverage snapping is the deferred R-9 residual).
 ///
 /// `major_x` is the `s15.16` major-edge x at this scanline (its integer part is the
-/// interpolation origin, [`row_start`] aligns to its fraction); `y_base` is the top scanline. 32-bit wrapping matches the reference's `int`
-/// arithmetic; the final `clamp_z` bounds the result to the depth range.
+/// interpolation origin, [`row_start`] aligns to its fraction); `y_base` is the top
+/// scanline. 32-bit wrapping matches the reference's `int` arithmetic; the final
+/// `clamp_z` bounds the result to the depth range.
 #[allow(
     clippy::cast_possible_truncation,
     reason = "major_x fields and the clamped result are within range for the casts"
