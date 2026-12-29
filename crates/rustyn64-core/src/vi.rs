@@ -208,6 +208,15 @@ impl Vi {
         crate::MASTER_HZ / (self.field_hz() * u64::from(self.total_halflines()))
     }
 
+    /// The master tick at which the scan reaches the next half-line. [`Vi::tick`]
+    /// only adds up time until then, and the next call finds the same sum when those
+    /// before it are left out.
+    #[cfg(feature = "fast-exec")]
+    pub(crate) fn next_halfline(&self) -> u64 {
+        let left = self.ticks_per_halfline().saturating_sub(self.acc);
+        self.prev_ticks.saturating_add(left)
+    }
+
     /// Advance the scan position by the master ticks elapsed since the last call
     /// and report whether the VI interrupt should fire.
     ///

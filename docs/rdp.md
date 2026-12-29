@@ -325,6 +325,12 @@ pointer) and passes it to `dispatch`, so a handler can read its later words
   `0,1,2,3,2,3,4,5`, not the naive `0,0,1,1,2,2,3,3`. The raw 16-bit texel is copied verbatim
   into the color image, clipped to the scissor.
 
+- **In 1- and 2-cycle mode** both commands go the way of a triangle (`draw_primitive`): the
+  edges are upright, `S`/`T` start at the upper left corner, `S` goes `DsDx` a column and `T`
+  goes `DtDy` a row, and `Flip` swaps those. So every texel format, the combiner, the blender
+  and the coverage work, and the lower right bound is not part of it. Matched to parallel-rdp
+  `CommandProcessor::op_texture_rectangle` and `op_texture_rectangle_flip`.
+
 Provenance: the command encoding, copy pipeline, and wrap order are cross-verified against
 the N64brew wiki and ParaLLEl-RDP (MIT). Validated by a **round-trip identity** test — a
 `Load Tile` texture blitted back by `Texture Rectangle` reproduces the source byte-for-byte
@@ -333,8 +339,8 @@ the N64brew wiki and ParaLLEl-RDP (MIT). Validated by a **round-trip identity** 
 vectors against Angrylion.
 
 Scope (**open residual R-8**): the 16-bit tile → 16-bit color image path is wired, including
-the 4-pixels-per-cycle non-1:1 selection. `Texture Rectangle Flip` (0x25), the 8/32-bit and TLUT
-copy paths, and the copy alpha-compare are deferred to the Sprint-3 fuzz; an
+the 4-pixels-per-cycle non-1:1 selection. In copy mode `Texture Rectangle Flip` (0x25), the
+8/32-bit and TLUT copy paths, and the copy alpha-compare are deferred to the Sprint-3 fuzz; an
 unsupported configuration draws nothing. The oracle count stays **93** — the n64-systemtest
 categories that exercise rendered output need the full 1-/2-cycle pipeline (Sprint 3).
 
@@ -350,6 +356,8 @@ matched to the ParaLLEl-RDP read layout (`texture.h`, MIT).
   "upper half, 128-byte aligned" rule is a **programmer requirement**, not a hardware
   rejection (the sampler reads the palette from the upper half, so a misplaced TLUT is
   simply not found). Enforcing a rejection would invent behavior, so it is not done.
+  Entries come 8 bytes apart with a tile of 4-bit texels, 16 with 8 bits and 32 with 16 bits
+  (parallel-rdp, `update_tmem_lut`), while the sampler always reads them 8 bytes apart.
 - **`fetch_texel(tile, s, t) -> [u8; 4]`** decodes RGBA16 (5551, 5→8 replication),
   RGBA32 (from the split TMEM: R,G low half, B,A high half), IA16/IA8/IA4, I8/I4 (alpha =
   intensity), and CI8/CI4 through the TLUT (CI4 folds `tile.palette` in as the high nibble
@@ -360,12 +368,13 @@ matched to the ParaLLEl-RDP read layout (`texture.h`, MIT).
   byte-identical to `tex_tri_ci4_tlut_16` apart from that one bit and whose golden is all
   black where the other renders the full palette.
 
-  Two limits are recorded rather than implied away. A **non-CI** tile with `tlut_en` **set**
-  is still not palette-mapped, though hardware would sample it through the TLUT: no vector
-  covers it and the RGBA/IA/I formats index the palette differently enough that deriving it
-  from prose would be invention. And `tlut_type` (bit 46) is decoded but **IA16 palettes are
-  deferred** — the lookup assumes RGBA16. Both stay wrong-but-known until a vector defines
-  them.
+  `tlut_type` (bit 46) says whether the entries are RGBA16 or IA16 (parallel-rdp,
+  `shaders/texture.h`).
+
+  One limit is recorded rather than implied away. A **non-CI** tile with `tlut_en` **set** is
+  still not palette-mapped, though hardware would sample it through the TLUT: no vector covers
+  it and the RGBA/IA/I formats index the palette differently enough that deriving it from
+  prose would be invention.
 
 **The read convention matches the loads.** TMEM is a natural big-endian byte array, so the
 sampler applies only the odd-row 32-bit-word swap `^= (t & 1) << 2` — the endian twiddles
@@ -476,6 +485,11 @@ port of Angrylion `dither.c` `rgb_dither`: a channel rounds up to the next 5-bit
 bits. It runs on both the no-Z and depth pixel paths in 1-/2-cycle mode (FILL/COPY bypass the
 combiner and do not dither), and is validated byte-for-byte against Angrylion by the `dither_tri_32`
 conformance vector. Noise dither (mode 2) reads the magic cell for now (**R-10** — no noise source).
+
+**The blender runs for every pixel** of a 1- or 2-cycle primitive, with or without a depth
+(`blend_pixel`). Where the depth test does not turn blending on, only the last cycle is left
+out: it lets `P` through, as it does for a pixel of full alpha that is weighed by its own
+alpha (parallel-rdp `blender.h`, `final_cycle`). So fog from a first cycle is on opaque pixels.
 
 Scope (**open residual R-11 / R-9**): the anti-aliased-edge divider LUT, the memory-alpha
 interpenetrating-Z blend-shift path, the `color_on_cvg` divide interaction,

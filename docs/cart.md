@@ -53,7 +53,8 @@ and the RDP) is documented in `docs/architecture.md` fact 2/3.
   4k/16k (flat, joybus 8-byte blocks), and the Controller Pak (flat 32 KiB,
   joybus 32-byte blocks). SRAM/FlashRAM route through `Cart::pi_write`/`pi_read`
   (the Bus's direct-I/O + DMA paths); the joybus backends are driven by the SI/PIF
-  module. Each round-trips byte-for-byte (unit tests).
+  module. Each round-trips byte-for-byte (unit tests). Which one a homebrew game
+  has is read from its header (`SaveType::from_homebrew_header`).
 
 ## Behavior
 

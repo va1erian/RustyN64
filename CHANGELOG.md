@@ -8,6 +8,27 @@ All notable changes to RustyN64 are documented here. The format is based on
 
 ### Fixed
 
+- **A palette loaded with a tile of 8- or 16-bit texels looked right.** The hardware then
+  leaves gaps between the entries, so that a program with this mistake shows most texels in
+  wrong colors or not at all. `Load TLUT` now does so too, after parallel-rdp's
+  `update_tmem_lut`.
+
+- **Opaque pixels had no fog, and nothing without a depth was ever blended.** The blender
+  was left out unless the depth test had turned blending on. The hardware always runs it:
+  without blending only its last cycle lets `P` through. So what the first of two cycles
+  mixes in, which is where fog comes, was missing. Primitives without a depth now go through
+  the blender too, and `force_blend` turns it on for them. After parallel-rdp `blender.h`.
+
+- **A textured rectangle outside COPY mode drew nothing useful.** `Texture Rectangle` and
+  its `Flip` were always taken for a copy of 16-bit texels, whatever the cycle type. In 1-
+  and 2-cycle mode they now go the way of a triangle with upright edges: all texel formats,
+  the combiner, the blender and the coverage. After parallel-rdp's `op_texture_rectangle`.
+
+- **Microcode never saw how far the RDP is.** `MFC0` of `c8`–`c15` returned what the RSP
+  itself had written there last: `DP_CURRENT` stayed 0 and `DP_STATUS` never changed, so a
+  program that waits for the RDP to finish a buffer of commands waited for ever. The Bus now
+  copies the registers to the RSP after every change of them.
+
 - **Textures and shading swam by up to a pixel along every slanted edge.** Shade and
   `S`/`T`/`W` were not aligned to where in a pixel the major edge lies (`xfrac`; depth was),
   the late latch of edges that lean away from the span (`do_offset`) was missing for all
@@ -128,6 +149,21 @@ All notable changes to RustyN64 are documented here. The format is based on
   roughly five runs. Production is unaffected — one thread calls `present`.
 
 ### Added
+
+- **Homebrew games have their save memory.** The save type is read from the header of a game
+  with the code `ED`, as libdragon's `ed64romconfig` writes it: EEPROM, SRAM and FlashRAM.
+  No header said so before, and `Cart::load` gave every game none.
+
+- **A frontend can plug in more than one controller.** `Cart::pif_set_controllers_connected`
+  reaches the setting of the PIF, which nothing outside the crate could.
+
+- **Palettes may have IA16 entries.** `tlut_type` of `Set Other Modes` was decoded and then
+  ignored, so that such a palette was read as RGBA16. After parallel-rdp's `texture.h`.
+
+- **`fast-exec` leaves out the RCP steps of an idle machine that would do nothing.** While
+  the CPU is parked in an idle loop, the RSP is halted and the RDP has no commands, the
+  scheduler goes on to the next audio sample or half-line at once. The state is the same as
+  with every step (`a_quiet_jump_leaves_the_machine_as_every_step_would`).
 
 - **The CPU recompiler is measured out before being built.** Stage 2's
   decomposition (profiler, source-line attribution, because everything inlines

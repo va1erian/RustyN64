@@ -115,11 +115,10 @@ pub struct Rsp {
     /// the RSP's own COP0 -- one set of physical registers, so one field.
     pub sp: sp::SpRegs,
     /// Shadow of the eight DP command registers (COP0 `c8`–`c15` =
-    /// `DP_START`/`END`/`CURRENT`/`STATUS`/…), so an `MFC0` reads back what a
-    /// prior `MTC0` in the same run wrote. The authoritative copy lives in
-    /// `rustyn64-rdp`; the Bus forwards each write there (`StepResult::dp_write`)
-    /// and this shadow is the RSP-local view — which is why reads of DP state the
-    /// RDP mutated on its own are not yet reflected here (Phase 3).
+    /// `DP_START`/`END`/`CURRENT`/`STATUS`/…) for `MFC0`. The authoritative copy
+    /// lives in `rustyn64-rdp`; the Bus forwards each write there
+    /// (`StepResult::dp_write`) and copies the registers back here after every
+    /// change, also those that the RDP makes on its own.
     pub dp: [u32; 8],
     /// The VU's three control registers (`VCO`, `VCC`, `VCE`).
     pub vu_ctrl: vu::Control,

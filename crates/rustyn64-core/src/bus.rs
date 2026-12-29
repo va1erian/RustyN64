@@ -677,6 +677,19 @@ impl Bus {
             // CPU uses at `0x0410_0000`. This is how the rdpq microcode's
             // `mtc0 DP_END` submits a command list to the RDP.
             self.rdp.dpc_write(u32::from(off), val);
+            self.show_rdp_registers();
+        }
+    }
+
+    /// Copy the RDP's command registers to where the RSP's `MFC0` finds them.
+    ///
+    /// They are one set of registers, but neither chip crate can name the other. So
+    /// this has to run after **every** change of them: a write from either processor,
+    /// and a command that the RDP consumed, which moves `DPC_CURRENT`. Microcode polls
+    /// that one to learn when a buffer of commands is free again.
+    fn show_rdp_registers(&mut self) {
+        for (offset, shown) in (0..).zip(&mut self.rsp.dp) {
+            *shown = self.rdp.dpc_read(offset);
         }
     }
 
@@ -690,6 +703,26 @@ impl Bus {
     /// counter now measures what its name says.
     pub(crate) const fn charge_rcp_step(&mut self) {
         self.rcp_steps = self.rcp_steps.wrapping_add(1);
+    }
+
+    /// The master tick before which no RCP step has anything to do, or 0 if the next
+    /// one may have: a processor of the RCP runs, or a PI write is in flight.
+    ///
+    /// Only the clock reaches that tick. Whoever writes a register before then has to
+    /// ask again, which is why only the idle batch uses this: no instruction runs there.
+    #[cfg(feature = "fast-exec")]
+    pub(crate) fn rcp_quiet_until(&self) -> u64 {
+        if self.rsp.sp.halted() && self.rdp.is_waiting() && !self.pi_io_busy() {
+            self.audio.next_due().min(self.vi.next_halfline())
+        } else {
+            0
+        }
+    }
+
+    /// Charge RCP steps that are left out because the chips would do nothing in them.
+    #[cfg(feature = "fast-exec")]
+    pub(crate) const fn charge_quiet_rcp_steps(&mut self, steps: u64) {
+        self.rcp_steps = self.rcp_steps.wrapping_add(steps);
     }
 
     /// Step the RDP against this bus's narrow [`VideoBus`] view (split-borrow).
@@ -736,6 +769,7 @@ impl Bus {
             }
         }
         self.rdp = rdp;
+        self.show_rdp_registers();
     }
 
     /// Drain the RDP command tap, leaving it empty.
@@ -2428,6 +2462,7 @@ impl CpuBus for Bus {
         }
         if Self::is_dp_register(addr) {
             self.rdp.dpc_write((addr >> 2) & 7, val);
+            self.show_rdp_registers();
             return;
         }
         if Self::is_vi_register(addr) {
@@ -2745,6 +2780,19 @@ mod tests {
                 right: 0x4444
             }
         );
+    }
+
+    /// The RSP polls `DPC_CURRENT` to learn when the RDP is done with a buffer.
+    #[test]
+    fn the_rsp_sees_how_far_the_rdp_is() {
+        const LIST: u32 = 0x100;
+        let mut bus = Bus::new();
+        bus.rdram[LIST as usize] = 0x27; // Sync Pipe
+        bus.write_u32(0x0410_0000, LIST);
+        bus.write_u32(0x0410_0004, LIST + 8);
+        assert_eq!(bus.rsp.dp[1..3], [LIST + 8, LIST], "the CPU gave it a list");
+        bus.rdp_tick();
+        assert_eq!(bus.rsp.dp[2], LIST + 8, "the RDP has read it");
     }
 
     /// **A `Sync Full` command drives the DP interrupt through to the CPU.** A
@@ -3388,6 +3436,32 @@ mod pi_tests {
             &bus.cart.save()[0x1000..0x1004],
             &0xDEAD_BEEFu32.to_be_bytes()
         );
+    }
+
+    #[test]
+    fn a_second_controller_answers_once_it_is_plugged_in() {
+        const FRAME: u32 = 0x2000;
+        const REPLY: usize = FRAME as usize + 0x100;
+        let read = |plug: bool| {
+            let mut bus = Bus::new();
+            if plug {
+                bus.cart
+                    .pif_set_controllers_connected([true, true, false, false]);
+            }
+            bus.controllers[1] = 0x4000_0203;
+            // Two controllers are asked: { TX=1, RX=4, cmd=0x01, 4 reply bytes } each.
+            let frame = [1, 4, 1, 0, 0, 0, 0, 1, 4, 1, 0, 0, 0, 0, 0xFE];
+            bus.rdram[FRAME as usize..][..frame.len()].copy_from_slice(&frame);
+            bus.rdram[FRAME as usize + 63] = 1;
+            bus.write_u32(0x0480_0000, FRAME);
+            bus.write_u32(0x0480_0010, 0x1FC0_07C0);
+            bus.write_u32(0x0480_0000, REPLY as u32);
+            bus.write_u32(0x0480_0004, 0x1FC0_07C0);
+            let answer: [u8; 5] = [8, 10, 11, 12, 13].map(|at| bus.rdram[REPLY + at]);
+            answer
+        };
+        assert_eq!(read(true), [4, 0x40, 0, 2, 3]);
+        assert_eq!(read(false)[0], 0x84, "no device");
     }
 
     /// **A controller read runs end to end through the SI joybus.** The CPU

@@ -534,6 +534,14 @@ impl Audio {
         }
     }
 
+    /// The master tick from which on a step does something: when the next sample is
+    /// due, or 0 while none is scheduled. A step before it only stamps the time, which
+    /// the next one does again, so a scheduler may leave it out.
+    #[must_use]
+    pub const fn next_due(&self) -> u64 {
+        self.next_sample_tick
+    }
+
     /// Advance the AI to `now` master ticks, emitting every output sample whose
     /// scheduled tick has arrived.
     ///

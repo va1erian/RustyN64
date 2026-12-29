@@ -1006,6 +1006,12 @@ const fn widen3(v: u32) -> u8 {
     ((v << 5) | (v << 2) | (v >> 1)) as u8
 }
 
+/// Decode an IA16 texel: the intensity in the high byte, the alpha in the low one.
+const fn decode_ia16(word: u32) -> [u8; 4] {
+    let [.., intensity, alpha] = word.to_be_bytes();
+    [intensity, intensity, intensity, alpha]
+}
+
 /// Decode a 16-bit RGBA5551 word to `[R, G, B, A]` (5→8 replication; 1-bit alpha).
 const fn decode_rgba16(w: u32) -> [u8; 4] {
     [
@@ -1144,14 +1150,11 @@ pub struct OtherModes {
     ///   palette-mapped, though hardware would sample it through the TLUT. No
     ///   vector covers that case, and the RGBA/IA/I formats index the palette
     ///   differently enough that implementing it from the prose alone would be
-    ///   inventing behavior. It stays wrong-but-honest until a vector defines it,
-    ///   the same posture as `tlut_type`'s IA16 palettes below.
+    ///   inventing behavior. It stays wrong-but-honest until a vector defines it.
     pub tlut_en: bool,
     /// TLUT texel format (bit 46): `false` = RGBA16, `true` = IA16
-    /// (N64brew *…/Commands* §0x2F). Decoded so it is available and so the flag
-    /// is not silently ignored; **IA16 palettes are still deferred** — the lookup
-    /// assumes RGBA16, and implementing IA16 without a vector would be inventing
-    /// behavior rather than emulating it.
+    /// (N64brew *…/Commands* §0x2F). The entries are read as `sample_texel_ci8_tlut`
+    /// does in parallel-rdp's `shaders/texture.h`.
     pub tlut_type: bool,
     /// Mid-texel filter (bit 44, R-13): when set and the bilinear sample lands
     /// exactly on the texel center (`sfrac == tfrac == 0x10`), the four neighbors
@@ -1256,6 +1259,20 @@ struct TexSetup {
     dy: [i32; 3],
     /// The [`latch_diff`] of each (zero unless the triangle is latched late).
     diff: [i32; 3],
+}
+
+/// Where the edges of a triangle or a rectangle go, those of a rectangle upright.
+struct Edges {
+    /// Whether the major edge is on the left.
+    flip: bool,
+    /// The quarter-scanline at which the attributes are taken.
+    latch_sub: i32,
+    /// `yh`, `ym` and `yl` in `s11.2`.
+    y: [i32; 3],
+    /// `xh`, `xm` and `xl` in `s11.16`.
+    x: [i32; 3],
+    /// How far each of those goes in a quarter-scanline.
+    slopes: [i32; 3],
 }
 
 /// Give every present attribute its [`latch_diff`] (a triangle with `do_offset`).
@@ -1898,6 +1915,15 @@ impl Rdp {
             || self.cmd_current >= self.cmd_end
     }
 
+    /// Whether a step changes nothing, and none after it will either until a register
+    /// is written: [`Rdp::tick_without_bus`]'s early-outs without the stall, which
+    /// burns down. Lets a scheduler leave such steps out.
+    #[must_use]
+    pub const fn is_waiting(&self) -> bool {
+        self.status & (DP_STATUS_FREEZE | DP_STATUS_XBUS) != 0
+            || (self.stall == 0 && self.cmd_current >= self.cmd_end)
+    }
+
     /// The part of a step that needs **no bus access**, returning `None` when it
     /// finished the step on its own and `Some(NeedsBus)` when work remains.
     ///
@@ -2252,8 +2278,9 @@ impl Rdp {
         }
     }
 
-    /// Apply a `Texture Rectangle` (0x24) / `Flip` (0x25) in **COPY mode**: blit a
-    /// tile into the color image. Word 0 carries the screen rectangle (`u10.2`)
+    /// Apply a `Texture Rectangle` (0x24) / `Flip` (0x25). In 1- and 2-cycle mode it is
+    /// drawn as a triangle is ([`Self::texture_rectangle_drawn`]); in **COPY mode** it
+    /// blits a tile into the color image. Word 0 carries the screen rectangle (`u10.2`)
     /// and the tile; word 1 (read from `cmd_base`) carries the texture start
     /// (`S`/`T`, `s10.5`) and the per-pixel increments (`DsDx`/`DtDy`, `s5.10`).
     ///
@@ -2287,6 +2314,10 @@ impl Rdp {
         bus: &mut B,
         flip: bool,
     ) {
+        if self.other_modes.cycle_type < CYCLE_TYPE_COPY {
+            self.texture_rectangle_drawn([hi, lo], cmd_base, bus, flip);
+            return;
+        }
         // Word 0: screen rectangle (u10.2) + tile index.
         let xl = (hi >> 12) & 0xFFF;
         let yl = hi & 0xFFF;
@@ -2410,12 +2441,6 @@ impl Rdp {
         reason = "the rasterizer's edge decode, span walk, and the flat/shaded/depth render paths are one tightly-coupled unit; splitting further would fragment the shared setup"
     )]
     fn triangle_fill<B: VideoBus>(&mut self, hi: u32, lo: u32, cmd_base: u32, bus: &mut B) {
-        let Some(bpp) = self.color_image_bpp() else {
-            return;
-        };
-        if self.color_image_width == 0 {
-            return;
-        }
         let flip = hi >> 23 & 1 != 0;
         // The primitive's base tile (bits 50:48 of the command = `hi` bits 18:16;
         // `(ewdata[0] >> 16) & 7` in Angrylion `rasterizer.c`). Selects the tile
@@ -2428,12 +2453,9 @@ impl Rdp {
         let yl = sext(hi & 0x3FFF, 14);
         let mut ym = sext(lo >> 16 & 0x3FFF, 14);
         let yh = sext(lo & 0x3FFF, 14);
-        if yl <= yh {
-            return; // degenerate
-        }
         // The triangle setup guarantees yh <= ym <= yl (sorted vertices); clamp
         // malformed input into range so the M/L edge split stays well-defined.
-        ym = ym.clamp(yh, yl);
+        ym = ym.clamp(yh, yl.max(yh));
         // Edge coefficients: words 1 (L), 2 (H major), 3 (M).
         //
         // The slopes `dx?dy` are `s13.16` **dx per pixel-row** (N64brew *…/Commands*
@@ -2476,17 +2498,6 @@ impl Rdp {
         ) >> SUB_SCANLINE_SHIFT
             & !1;
 
-        // Scissor in integer pixels (u10.2 -> pixel).
-        let sx0 = i32::from(self.scissor_ulx) >> 2;
-        let sx1 = i32::from(self.scissor_lrx) >> 2;
-        let sy0 = i32::from(self.scissor_uly) >> 2;
-        let sy1 = i32::from(self.scissor_lry) >> 2;
-        let start_line = (yh >> 2).max(sy0);
-        let end_line = ((yl - 1) >> 2).min(sy1 - 1);
-        let yh_base = yh & !3;
-        let width = i32::from(self.color_image_width);
-        let stride = (width as u32).wrapping_mul(bpp);
-
         // Per-pixel depth path (T-33-004 PR-B part 2a): active when the command
         // carries z-coefficients (bit 56, the opcode's low bit) and `Set Other
         // Modes` enables the depth test or update. The z-suffix follows the 4-word
@@ -2511,7 +2522,60 @@ impl Rdp {
         if latched_late {
             latch_late(&mut z_setup, &mut shade_setup, &mut tex_setup);
         }
-        let latch_sub = if latched_late { 3 } else { 0 };
+        let edges = Edges {
+            flip,
+            latch_sub: if latched_late { 3 } else { 0 },
+            y: [yh, ym, yl],
+            x: [xh, xm, xl],
+            slopes: [dxhdy, dxmdy, dxldy],
+        };
+        self.draw_primitive(&edges, base_tile, z_setup, shade_setup, tex_setup, bus);
+    }
+
+    /// Draw the pixels between the edges of a triangle or a textured rectangle.
+    #[allow(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        clippy::needless_pass_by_ref_mut,
+        clippy::similar_names
+    )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the span walk and the flat/shaded/depth render paths are one tightly-coupled unit; splitting further would fragment the shared setup"
+    )]
+    fn draw_primitive<B: VideoBus>(
+        &self,
+        edges: &Edges,
+        base_tile: usize,
+        z_setup: Option<ZTriSetup>,
+        shade_setup: Option<ShadeSetup>,
+        tex_setup: Option<TexSetup>,
+        bus: &mut B,
+    ) {
+        let Some(bpp) = self.color_image_bpp() else {
+            return;
+        };
+        let &Edges {
+            flip,
+            latch_sub,
+            y: [yh, ym, yl],
+            x: [xh, xm, xl],
+            slopes: [dxhdy, dxmdy, dxldy],
+        } = edges;
+        if self.color_image_width == 0 || yl <= yh {
+            return;
+        }
+        // Scissor in integer pixels (u10.2 -> pixel).
+        let sx0 = i32::from(self.scissor_ulx) >> 2;
+        let sx1 = i32::from(self.scissor_lrx) >> 2;
+        let sy0 = i32::from(self.scissor_uly) >> 2;
+        let sy1 = i32::from(self.scissor_lry) >> 2;
+        let start_line = (yh >> 2).max(sy0);
+        let end_line = ((yl - 1) >> 2).min(sy1 - 1);
+        let yh_base = yh & !3;
+        let width = i32::from(self.color_image_width);
+        let stride = (width as u32).wrapping_mul(bpp);
+
         // **The CYCLE TYPE decides the path, not the presence of a shade block**
         // (ledger R-21's still-open half, now closed). A *flat* triangle — one
         // with no shade and no texture coefficients — used to fall through to
@@ -2636,11 +2700,10 @@ impl Rdp {
             } else if has_color {
                 // The no-Z path (a triangle with no z-suffix): the combiner color.
                 // In 1-/2-cycle mode each pixel's sub-pixel coverage gates the write
-                // and is stored in the pixel alpha (the AA/`cvg_dest` write-back); the
-                // memory-read blender still lives only on the depth path (R-9/R-11).
+                // and is stored in the pixel alpha (the AA/`cvg_dest` write-back).
                 #[allow(clippy::cast_sign_loss, reason = "x >= 0 within a clipped span")]
                 for x in x0..=x1 {
-                    let (mut color, _shade_alpha) = self.combined_color(
+                    let (mut color, shade_alpha) = self.combined_color(
                         shade_setup.as_ref(),
                         tex_setup.as_ref(),
                         base_tile,
@@ -2655,6 +2718,10 @@ impl Rdp {
                     if !self.alpha_compare_passes(color[3]) {
                         continue;
                     }
+                    // Without a depth there is nothing that could turn it on but this.
+                    let blend_en = self.other_modes.force_blend;
+                    let at = [row_addr, x as u32, bpp];
+                    self.blend_pixel(&mut color, shade_alpha, blend_en, at, bus);
                     // `stored_cvg` is `Some` only on the sub-pixel path, because
                     // only there is `color[3]` a coverage value rather than the
                     // combiner's alpha. Writing the hidden plane from a combiner
@@ -2684,6 +2751,44 @@ impl Rdp {
                 }
             }
         }
+    }
+
+    /// A textured rectangle in 1- or 2-cycle mode: a triangle whose edges are upright, and
+    /// whose texture goes `DsDx` a column and `DtDy` a row (`Flip` swaps them). After
+    /// parallel-rdp `CommandProcessor::op_texture_rectangle`, whose edges have one
+    /// fraction bit less than ours.
+    fn texture_rectangle_drawn<B: VideoBus>(
+        &self,
+        [hi, lo]: [u32; 2],
+        cmd_base: u32,
+        bus: &mut B,
+        flip: bool,
+    ) {
+        let coordinate = |word: u32, shift: u32| sext(word >> shift & 0xFFF, 13);
+        let [right, left] = [hi, lo].map(|word| coordinate(word, 12) << 14);
+        let [bottom, top] = [hi, lo].map(|word| coordinate(word, 0));
+        let start = bus.rdram_read_u32(cmd_base.wrapping_add(8));
+        let step = bus.rdram_read_u32(cmd_base.wrapping_add(12));
+        let [along_s, along_t] = [step >> 16, step].map(|step| sext16(step) << 11);
+        let mut tex = TexSetup {
+            base: [sext16(start >> 16) << 16, sext16(start) << 16, 0],
+            ..TexSetup::default()
+        };
+        let [across, down] = if flip {
+            [[0, along_t, 0], [along_s, 0, 0]]
+        } else {
+            [[along_s, 0, 0], [0, along_t, 0]]
+        };
+        (tex.dx, tex.de, tex.dy) = (across, down, down);
+        let edges = Edges {
+            flip: true,
+            latch_sub: 0,
+            y: [top, bottom, bottom],
+            x: [left, right, right],
+            slopes: [0; 3],
+        };
+        let tile = (lo >> 24 & 7) as usize;
+        self.draw_primitive(&edges, tile, None, None, Some(tex), bus);
     }
 
     /// Decode the z-coefficient suffix of a `Fill Triangle` — present when bit 56
@@ -3253,26 +3358,13 @@ impl Rdp {
                     if !self.alpha_compare_passes(color[3]) {
                         continue;
                     }
-                    // The blender runs only when the depth test enabled it (translucent /
-                    // AA-edge pixels); an opaque pixel keeps the combiner color, matching
-                    // the reference's `!blend_en` fast-path. The full opaque-alpha fast path
-                    // and coverage-driven alpha are R-11.
-                    if dr.blend_en {
-                        let memory = Self::read_pixel(row_addr, xu, bpp, bus);
-                        let rgb = self.blend(BlendInputs {
-                            pixel: color,
-                            memory,
-                            blend_color: unpack_rgba(self.blend_color),
-                            fog: unpack_rgba(self.fog_color),
-                            // The blender's shade-alpha mux input (`A`-select 2) is the
-                            // interpolated shade alpha, independent of the combiner output
-                            // alpha (`A`-select 0, carried in `pixel[3]`).
-                            shade_alpha,
-                        });
-                        // The blender produces RGB only; the alpha byte keeps the combiner
-                        // output alpha unless sub-pixel coverage overrides it below.
-                        color = [rgb[0], rgb[1], rgb[2], color[3]];
-                    }
+                    self.blend_pixel(
+                        &mut color,
+                        shade_alpha,
+                        dr.blend_en,
+                        [row_addr, xu, bpp],
+                        bus,
+                    );
                     // Store the sub-pixel coverage in the pixel alpha (1-/2-cycle mode).
                     if let Some(c) = pixel_cov {
                         color[3] = c << 5;
@@ -3457,9 +3549,7 @@ impl Rdp {
     /// re-masks (`blender.h:142`), so an over-range blend wraps exactly as hardware
     /// does — software is expected to keep `a0 + a1 + 1 ≈ 32`.
     ///
-    /// The final-cycle early-return fast paths (opaque passthrough, `color_on_cvg`),
-    /// the anti-aliased divider path, alpha-compare, dither, and Z are **open
-    /// residual R-11**; `blend_cycle` always takes the no-divide branch for now.
+    /// `color_on_cvg` and the anti-aliased divider path are **open residual R-11**; `blend_cycle` always takes the no-divide branch for now.
     #[must_use]
     pub fn blend_cycle(cycle: BlendCycle, inp: &BlendInputs) -> [u8; 3] {
         let p = blend_rgb_input(cycle.p, inp);
@@ -3473,6 +3563,47 @@ impl Rdp {
             *o = ((blended >> 5) & 0xFF) as u8;
         }
         out
+    }
+
+    /// Run the color of a pixel through the blender, whose place is given by the address of
+    /// its row, `x` and the bytes of a pixel. FILL and COPY mode go around it.
+    ///
+    /// The blender always runs: without `blend_en` it is only its **last** cycle that lets
+    /// `P` through as it is. So the fog that a first cycle mixes in is also on opaque pixels.
+    fn blend_pixel<B: VideoBus>(
+        &self,
+        color: &mut [u8; 4],
+        shade_alpha: u8,
+        blend_en: bool,
+        [row_addr, x, bpp]: [u32; 3],
+        bus: &B,
+    ) {
+        if self.other_modes.cycle_type >= CYCLE_TYPE_COPY {
+            return;
+        }
+        let inputs = BlendInputs {
+            pixel: *color,
+            memory: Self::read_pixel(row_addr, x, bpp, bus),
+            blend_color: unpack_rgba(self.blend_color),
+            fog: unpack_rgba(self.fog_color),
+            // The blender's shade-alpha mux input (`A`-select 2) is the interpolated shade
+            // alpha, independent of the combiner output alpha (`A`-select 0).
+            shade_alpha,
+        };
+        // The blender makes no alpha: that stays the one of the combiner.
+        color[..3].copy_from_slice(&self.blend(inputs, blend_en));
+    }
+
+    /// The last cycle of the blender. It lets `P` through if nothing is to be blended, and
+    /// if a pixel that is not clear at all is weighed by its own alpha (parallel-rdp
+    /// `shaders/blender.h`, `final_cycle`).
+    fn blend_last(cycle: BlendCycle, inp: &BlendInputs, blend_en: bool) -> [u8; 3] {
+        let is_opaque = cycle.a == 0 && cycle.b == 0 && inp.pixel[3] == 0xFF;
+        if blend_en && !is_opaque {
+            Self::blend_cycle(cycle, inp)
+        } else {
+            blend_rgb_input(cycle.p, inp)
+        }
     }
 
     /// Evaluate the whole blender for a pixel: blend cycle 0 alone in 1-cycle
@@ -3492,15 +3623,15 @@ impl Rdp {
     /// fabricated Copy/Fill result, because the honest contract is "not called", not
     /// "called and returns something"; for cycle type 0 it correctly runs cycle 0 once.
     #[must_use]
-    pub fn blend(&self, mut inp: BlendInputs) -> [u8; 3] {
+    pub fn blend(&self, mut inp: BlendInputs, blend_en: bool) -> [u8; 3] {
         if self.other_modes.cycle_type == 1 {
             let rgb0 = Self::blend_cycle(self.other_modes.blend[0], &inp);
             inp.pixel[0] = rgb0[0];
             inp.pixel[1] = rgb0[1];
             inp.pixel[2] = rgb0[2];
-            return Self::blend_cycle(self.other_modes.blend[1], &inp);
+            return Self::blend_last(self.other_modes.blend[1], &inp, blend_en);
         }
-        Self::blend_cycle(self.other_modes.blend[0], &inp)
+        Self::blend_last(self.other_modes.blend[0], &inp, blend_en)
     }
 
     /// The per-pixel depth test and coverage/blend derivation — a faithful port of
@@ -3860,6 +3991,11 @@ impl Rdp {
     /// adjacent `u16` slots — so entry `i` occupies 8 bytes at TMEM byte
     /// `tmem_addr*8 + i*8`. The count is inclusive (`(SH>>2) − (SL>>2) + 1`).
     ///
+    /// That is with a tile of 4-bit texels. With 8 or 16 bits the entries come two or
+    /// four times as far apart, and what lies between them stays as it was
+    /// (ParaLLEl-RDP `shaders/tmem_update.comp`, `update_tmem_lut`). 32 bits are not
+    /// supported there, and are taken like 16 here.
+    ///
     /// The destination is wherever the tile's `tmem_addr` points; a correct
     /// program sets it into the upper 2 KiB (byte >= 0x800), aligned to 128 bytes
     /// (N64brew *…/Commands* §Load TLUT). That is a **programmer requirement, not
@@ -3876,12 +4012,13 @@ impl Rdp {
         }
         let count = sh - sl + 1;
         let tmem_base = u32::from(self.tiles[index].tmem_addr) * 8;
+        let stride = 8 << u32::from(self.tiles[index].size).min(2);
         let src_base = self.tex_image_addr.wrapping_add(sl * 2); // 16-bit source
         for i in 0..count {
             let src = src_base.wrapping_add(i * 2);
             let hi_b = bus.rdram_read(src);
             let lo_b = bus.rdram_read(src.wrapping_add(1));
-            let dst = tmem_base + i * 8;
+            let dst = tmem_base + i * stride;
             for k in 0..4u32 {
                 let slot = (dst + k * 2) as usize;
                 self.tmem_write(slot, hi_b);
@@ -3933,12 +4070,7 @@ impl Rdp {
                     self.tmem_byte(bo.wrapping_add(TMEM_HIGH + 1) as usize),
                 ]
             }
-            (3, 2) => {
-                // IA16: I high byte, A low byte.
-                let w = self.tmem_u16(off16 ^ swap);
-                let i = (w >> 8) as u8;
-                [i, i, i, (w & 0xFF) as u8]
-            }
+            (3, 2) => decode_ia16(self.tmem_u16(off16 ^ swap)), // IA16
             (3, 1) => {
                 // IA8: I high nibble, A low nibble (each 4->8).
                 let byte = self.tmem_byte((off8 ^ swap) as usize);
@@ -4005,14 +4137,17 @@ impl Rdp {
         (byte >> ((!s & 1) * 4)) & 0xF
     }
 
-    /// Look up a TLUT entry by 8-bit index `ci` and decode it as RGBA5551.
+    /// Look up a TLUT entry by 8-bit index `ci` and decode it as `tlut_type` says.
     ///
     /// Entry `ci` is the quadrupled 16-bit word at TMEM byte `0x800 + ci*8` (the
-    /// four copies are identical after `Load TLUT`, so the first is read). The
-    /// `IA16` TLUT type (Other Modes `tlut_type = 1`) is deferred; RGBA16 is
-    /// assumed.
+    /// four copies are identical after `Load TLUT`, so the first is read).
     fn tlut_lookup(&self, ci: u32) -> [u8; 4] {
-        decode_rgba16(self.tmem_u16(TMEM_HIGH.wrapping_add(ci.wrapping_mul(8))))
+        let entry = self.tmem_u16(TMEM_HIGH.wrapping_add(ci.wrapping_mul(8)));
+        if self.other_modes.tlut_type {
+            decode_ia16(entry)
+        } else {
+            decode_rgba16(entry)
+        }
     }
 
     /// Read one byte of TMEM.
@@ -5325,6 +5460,21 @@ mod tests {
         );
     }
 
+    /// **The TLUT type says how an entry is read.** The same two bytes are a color, or
+    /// with `tlut_type` an intensity and an alpha of 8 bits each.
+    #[test]
+    fn fetch_texel_reads_an_ia16_tlut() {
+        let mut rdp = Rdp::new();
+        rdp.other_modes.tlut_en = true;
+        rdp.tmem_write(0, 5);
+        rdp.tmem_write(0x828, 0x40);
+        rdp.tmem_write(0x829, 0x8F);
+        let read = |rdp: &Rdp| rdp.fetch_texel(&tile_fmt(2, 1), 0, 0);
+        assert_eq!(read(&rdp), decode_rgba16(0x408F));
+        rdp.other_modes.tlut_type = true;
+        assert_eq!(read(&rdp), [0x40, 0x40, 0x40, 0x8F]);
+    }
+
     /// **`fetch_texel` applies the odd-row swap.** Row 1 reads through the
     /// `^= (t & 1) << 2` twiddle, so the same TMEM contents sample differently on
     /// even vs odd rows — matching how the loads wrote them.
@@ -5365,6 +5515,28 @@ mod tests {
         assert_eq!(rdp.tmem_byte(0x809), 0xC1);
         assert_eq!(rdp.tmem_byte(0x80E), 0x07, "entry1 4th copy");
         assert_eq!(rdp.tiles[0].sh, 4, "Load TLUT latches the tile size");
+    }
+
+    /// **The size of the tile says how far apart the entries of a palette come.** Only
+    /// 4-bit texels give the one that the sampler reads.
+    #[test]
+    fn load_tlut_spreads_entries_by_the_size_of_the_tile() {
+        let mut mem = alloc::vec![0u8; 0x200];
+        mem[0x100..0x104].copy_from_slice(&[0xF8, 0x01, 0x07, 0xC1]);
+        let bus = SliceBus {
+            mem,
+            dp_raised: false,
+        };
+        for (size, second) in [(0, 0x808), (1, 0x810), (2, 0x820)] {
+            let mut rdp = Rdp::new();
+            rdp.tiles[0].tmem_addr = 0x100;
+            rdp.tiles[0].size = size;
+            rdp.tex_image_addr = 0x100;
+            rdp.load_tlut(0x0000_0000, 0x0000_4000, &bus);
+            let written = (0x800..0x840).filter(|at| rdp.tmem_byte(*at) != 0);
+            let expected = (0x800..0x808).chain(second..second + 8);
+            assert!(written.eq(expected), "tiles of size {size}");
+        }
     }
 
     /// **`fetch_texel` never debug-panics on oversized coordinates.** An
@@ -5796,6 +5968,7 @@ mod tests {
             dp_raised: false,
         };
         let mut rdp = Rdp::new();
+        rdp.other_modes.cycle_type = CYCLE_TYPE_COPY;
         // Load the texture into TMEM (tile 0: 16-bit, line 1).
         rdp.tex_image_size = 2;
         rdp.tex_image_width = 4;
@@ -5871,6 +6044,48 @@ mod tests {
             bus.mem[0x200..0x210].iter().all(|&b| b == 0),
             "8-bit target draws nothing"
         );
+    }
+
+    /// Outside COPY mode a textured rectangle goes through the combiner, starts at any
+    /// texel, and leaves out its last column and row.
+    #[test]
+    fn texture_rectangle_draws_in_one_cycle_mode() {
+        let texels: [u16; 8] = [
+            0x0843, 0x1085, 0x18C7, 0x2109, 0x294B, 0x318D, 0x39CF, 0x4211,
+        ];
+        let mut mem = alloc::vec![0u8; 0x400];
+        for (i, texel) in texels.iter().enumerate() {
+            mem[0x100 + i * 2..][..2].copy_from_slice(&texel.to_be_bytes());
+        }
+        // From the second texel on, and one texel a pixel.
+        mem[0x308..0x30C].copy_from_slice(&0x0020_0000u32.to_be_bytes());
+        mem[0x30C..0x310].copy_from_slice(&0x0400_0400u32.to_be_bytes());
+        let mut bus = SliceBus {
+            mem,
+            dp_raised: false,
+        };
+        let mut rdp = Rdp::new();
+        rdp.tex_image_size = 2;
+        rdp.tex_image_width = 4;
+        rdp.tex_image_addr = 0x100;
+        rdp.tiles[0].size = 2;
+        rdp.tiles[0].line = 1;
+        rdp.load_tile(0x0000_0000, 0x0000_C004, &bus);
+        rdp.color_image_size = 2;
+        rdp.color_image_width = 4;
+        rdp.color_image = 0x200;
+        rdp.scissor_lrx = 4 << 2;
+        rdp.scissor_lry = 2 << 2;
+        // The combiner passes the texel: (0 - 0) * 0 + TEXEL0 for color and alpha.
+        rdp.dispatch(0x3C, 0x3CFF_FFFF, 0xFFFC_F279, 0, &mut bus);
+        rdp.dispatch(0x2F, 0x2F00_00F0, 0, 0, &mut bus);
+        // Three columns and one row of the image of 4x2.
+        rdp.dispatch(OP_TEXTURE_RECTANGLE, 3 << 14 | 1 << 2, 0, 0x300, &mut bus);
+        let drawn = |i: usize| u16::from_be_bytes([bus.mem[0x200 + i * 2], bus.mem[0x201 + i * 2]]);
+        for i in 0..3 {
+            assert_eq!(drawn(i) >> 1, texels[i + 1] >> 1, "pixel {i}");
+        }
+        assert_eq!([drawn(3), drawn(4)], [0; 2], "the last column and row stay");
     }
 
     // ---- T-33-001: flat-fill triangle rasterizer ----
@@ -6474,7 +6689,41 @@ mod tests {
             Rdp::blend_cycle(rdp.other_modes.blend[0], &inp),
             [93, 93, 93]
         );
-        assert_eq!(rdp.blend(inp), [90, 90, 90], "2-cycle chains forward");
+        assert_eq!(rdp.blend(inp, true), [90, 90, 90], "2-cycle chains forward");
+    }
+
+    /// Fog is mixed in by the first cycle, also where nothing is blended with the memory:
+    /// then the second one lets its `P` through as it is.
+    #[test]
+    fn an_opaque_pixel_has_fog() {
+        let mut rdp = Rdp::new();
+        rdp.other_modes.cycle_type = CYCLE_TYPE_2CYCLE;
+        // The pixel by the alpha of the shade, and the fog by the rest.
+        rdp.other_modes.blend[0] = BlendCycle {
+            p: 0,
+            a: 2,
+            m: 3,
+            b: 0,
+        };
+        rdp.other_modes.blend[1] = BlendCycle {
+            p: 0,
+            a: 0,
+            m: 1,
+            b: 0,
+        };
+        let inputs = BlendInputs {
+            pixel: [200, 0, 0, 0x80],
+            memory: [0, 255, 0, 0],
+            fog: [0, 0, 200, 0xFF],
+            shade_alpha: 0x80,
+            ..BlendInputs::default()
+        };
+        assert_eq!(rdp.blend(inputs, false), [100, 0, 100], "half of it is fog");
+        assert_ne!(
+            rdp.blend(inputs, true)[1],
+            0,
+            "the memory only if it blends"
+        );
     }
 
     /// **The `B = 1 − A` select complements the *resolved* `A`, not pixel alpha.**
