@@ -8,6 +8,11 @@ All notable changes to RustyN64 are documented here. The format is based on
 
 ### Fixed
 
+- **Microcode never saw how far the RDP is.** `MFC0` of `c8`–`c15` returned what the RSP
+  itself had written there last: `DP_CURRENT` stayed 0 and `DP_STATUS` never changed, so a
+  program that waits for the RDP to finish a buffer of commands waited for ever. The Bus now
+  copies the registers to the RSP after every change of them.
+
 - **Textures and shading swam by up to a pixel along every slanted edge.** Shade and
   `S`/`T`/`W` were not aligned to where in a pixel the major edge lies (`xfrac`; depth was),
   the late latch of edges that lean away from the span (`do_offset`) was missing for all

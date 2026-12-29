@@ -677,6 +677,19 @@ impl Bus {
             // CPU uses at `0x0410_0000`. This is how the rdpq microcode's
             // `mtc0 DP_END` submits a command list to the RDP.
             self.rdp.dpc_write(u32::from(off), val);
+            self.show_rdp_registers();
+        }
+    }
+
+    /// Copy the RDP's command registers to where the RSP's `MFC0` finds them.
+    ///
+    /// They are one set of registers, but neither chip crate can name the other. So
+    /// this has to run after **every** change of them: a write from either processor,
+    /// and a command that the RDP consumed, which moves `DPC_CURRENT`. Microcode polls
+    /// that one to learn when a buffer of commands is free again.
+    fn show_rdp_registers(&mut self) {
+        for (offset, shown) in (0..).zip(&mut self.rsp.dp) {
+            *shown = self.rdp.dpc_read(offset);
         }
     }
 
@@ -736,6 +749,7 @@ impl Bus {
             }
         }
         self.rdp = rdp;
+        self.show_rdp_registers();
     }
 
     /// Drain the RDP command tap, leaving it empty.
@@ -2428,6 +2442,7 @@ impl CpuBus for Bus {
         }
         if Self::is_dp_register(addr) {
             self.rdp.dpc_write((addr >> 2) & 7, val);
+            self.show_rdp_registers();
             return;
         }
         if Self::is_vi_register(addr) {
@@ -2745,6 +2760,19 @@ mod tests {
                 right: 0x4444
             }
         );
+    }
+
+    /// The RSP polls `DPC_CURRENT` to learn when the RDP is done with a buffer.
+    #[test]
+    fn the_rsp_sees_how_far_the_rdp_is() {
+        const LIST: u32 = 0x100;
+        let mut bus = Bus::new();
+        bus.rdram[LIST as usize] = 0x27; // Sync Pipe
+        bus.write_u32(0x0410_0000, LIST);
+        bus.write_u32(0x0410_0004, LIST + 8);
+        assert_eq!(bus.rsp.dp[1..3], [LIST + 8, LIST], "the CPU gave it a list");
+        bus.rdp_tick();
+        assert_eq!(bus.rsp.dp[2], LIST + 8, "the RDP has read it");
     }
 
     /// **A `Sync Full` command drives the DP interrupt through to the CPU.** A
