@@ -16,6 +16,9 @@ All notable changes to RustyN64 are documented here. The format is based on
   **none** does. The Angrylion vectors did not catch it: they match before and after.
   See `docs/rdp.md`.
 
+- **A guest that prints to the `ISViewer` forever no longer fills the host's memory.** At
+  most 1 MiB of unread text is kept, and the new `Bus::take_isviewer_output` takes it.
+
 - **Audio chopped rather than played, because the frontend offered the device
   `fps / 60` of what it consumes and silence for the rest.** With the core at
   ~8.5 FPS that is 14.2% — measured, at the device: **0 of 469** callbacks were
