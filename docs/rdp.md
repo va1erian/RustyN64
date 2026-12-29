@@ -366,12 +366,13 @@ matched to the ParaLLEl-RDP read layout (`texture.h`, MIT).
   byte-identical to `tex_tri_ci4_tlut_16` apart from that one bit and whose golden is all
   black where the other renders the full palette.
 
-  Two limits are recorded rather than implied away. A **non-CI** tile with `tlut_en` **set**
-  is still not palette-mapped, though hardware would sample it through the TLUT: no vector
-  covers it and the RGBA/IA/I formats index the palette differently enough that deriving it
-  from prose would be invention. And `tlut_type` (bit 46) is decoded but **IA16 palettes are
-  deferred** — the lookup assumes RGBA16. Both stay wrong-but-known until a vector defines
-  them.
+  `tlut_type` (bit 46) says whether the entries are RGBA16 or IA16 (parallel-rdp,
+  `shaders/texture.h`).
+
+  One limit is recorded rather than implied away. A **non-CI** tile with `tlut_en` **set** is
+  still not palette-mapped, though hardware would sample it through the TLUT: no vector covers
+  it and the RGBA/IA/I formats index the palette differently enough that deriving it from
+  prose would be invention.
 
 **The read convention matches the loads.** TMEM is a natural big-endian byte array, so the
 sampler applies only the odd-row 32-bit-word swap `^= (t & 1) << 2` — the endian twiddles

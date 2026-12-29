@@ -15,6 +15,9 @@ All notable changes to RustyN64 are documented here. The format is based on
 - **A frontend can plug in more than one controller.** `Cart::pif_set_controllers_connected`
   reaches the setting of the PIF, which nothing outside the crate could.
 
+- **Palettes may have IA16 entries.** `tlut_type` of `Set Other Modes` was decoded and then
+  ignored, so that such a palette was read as RGBA16. After parallel-rdp's `texture.h`.
+
 - **`fast-exec` leaves out the RCP steps of an idle machine that would do nothing.** While
   the CPU is parked in an idle loop, the RSP is halted and the RDP has no commands, the
   scheduler goes on to the next audio sample or half-line at once. The state is the same as

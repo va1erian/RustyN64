@@ -1006,6 +1006,12 @@ const fn widen3(v: u32) -> u8 {
     ((v << 5) | (v << 2) | (v >> 1)) as u8
 }
 
+/// Decode an IA16 texel: the intensity in the high byte, the alpha in the low one.
+const fn decode_ia16(word: u32) -> [u8; 4] {
+    let [.., intensity, alpha] = word.to_be_bytes();
+    [intensity, intensity, intensity, alpha]
+}
+
 /// Decode a 16-bit RGBA5551 word to `[R, G, B, A]` (5→8 replication; 1-bit alpha).
 const fn decode_rgba16(w: u32) -> [u8; 4] {
     [
@@ -1144,14 +1150,11 @@ pub struct OtherModes {
     ///   palette-mapped, though hardware would sample it through the TLUT. No
     ///   vector covers that case, and the RGBA/IA/I formats index the palette
     ///   differently enough that implementing it from the prose alone would be
-    ///   inventing behavior. It stays wrong-but-honest until a vector defines it,
-    ///   the same posture as `tlut_type`'s IA16 palettes below.
+    ///   inventing behavior. It stays wrong-but-honest until a vector defines it.
     pub tlut_en: bool,
     /// TLUT texel format (bit 46): `false` = RGBA16, `true` = IA16
-    /// (N64brew *…/Commands* §0x2F). Decoded so it is available and so the flag
-    /// is not silently ignored; **IA16 palettes are still deferred** — the lookup
-    /// assumes RGBA16, and implementing IA16 without a vector would be inventing
-    /// behavior rather than emulating it.
+    /// (N64brew *…/Commands* §0x2F). The entries are read as `sample_texel_ci8_tlut`
+    /// does in parallel-rdp's `shaders/texture.h`.
     pub tlut_type: bool,
     /// Mid-texel filter (bit 44, R-13): when set and the bilinear sample lands
     /// exactly on the texel center (`sfrac == tfrac == 0x10`), the four neighbors
@@ -4061,12 +4064,7 @@ impl Rdp {
                     self.tmem_byte(bo.wrapping_add(TMEM_HIGH + 1) as usize),
                 ]
             }
-            (3, 2) => {
-                // IA16: I high byte, A low byte.
-                let w = self.tmem_u16(off16 ^ swap);
-                let i = (w >> 8) as u8;
-                [i, i, i, (w & 0xFF) as u8]
-            }
+            (3, 2) => decode_ia16(self.tmem_u16(off16 ^ swap)), // IA16
             (3, 1) => {
                 // IA8: I high nibble, A low nibble (each 4->8).
                 let byte = self.tmem_byte((off8 ^ swap) as usize);
@@ -4133,14 +4131,17 @@ impl Rdp {
         (byte >> ((!s & 1) * 4)) & 0xF
     }
 
-    /// Look up a TLUT entry by 8-bit index `ci` and decode it as RGBA5551.
+    /// Look up a TLUT entry by 8-bit index `ci` and decode it as `tlut_type` says.
     ///
     /// Entry `ci` is the quadrupled 16-bit word at TMEM byte `0x800 + ci*8` (the
-    /// four copies are identical after `Load TLUT`, so the first is read). The
-    /// `IA16` TLUT type (Other Modes `tlut_type = 1`) is deferred; RGBA16 is
-    /// assumed.
+    /// four copies are identical after `Load TLUT`, so the first is read).
     fn tlut_lookup(&self, ci: u32) -> [u8; 4] {
-        decode_rgba16(self.tmem_u16(TMEM_HIGH.wrapping_add(ci.wrapping_mul(8))))
+        let entry = self.tmem_u16(TMEM_HIGH.wrapping_add(ci.wrapping_mul(8)));
+        if self.other_modes.tlut_type {
+            decode_ia16(entry)
+        } else {
+            decode_rgba16(entry)
+        }
     }
 
     /// Read one byte of TMEM.
@@ -5451,6 +5452,21 @@ mod tests {
             [0, 0xFF, 0, 0xFF],
             "CI4 index = nibble | palette<<4"
         );
+    }
+
+    /// **The TLUT type says how an entry is read.** The same two bytes are a color, or
+    /// with `tlut_type` an intensity and an alpha of 8 bits each.
+    #[test]
+    fn fetch_texel_reads_an_ia16_tlut() {
+        let mut rdp = Rdp::new();
+        rdp.other_modes.tlut_en = true;
+        rdp.tmem_write(0, 5);
+        rdp.tmem_write(0x828, 0x40);
+        rdp.tmem_write(0x829, 0x8F);
+        let read = |rdp: &Rdp| rdp.fetch_texel(&tile_fmt(2, 1), 0, 0);
+        assert_eq!(read(&rdp), decode_rgba16(0x408F));
+        rdp.other_modes.tlut_type = true;
+        assert_eq!(read(&rdp), [0x40, 0x40, 0x40, 0x8F]);
     }
 
     /// **`fetch_texel` applies the odd-row swap.** Row 1 reads through the
