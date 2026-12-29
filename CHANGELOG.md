@@ -6,6 +6,12 @@ All notable changes to RustyN64 are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **Homebrew games have their save memory.** The save type is read from the header of a game
+  with the code `ED`, as libdragon's `ed64romconfig` writes it: EEPROM, SRAM and FlashRAM.
+  No header said so before, and `Cart::load` gave every game none.
+
 ### Fixed
 
 - **Opaque pixels had no fog, and nothing without a depth was ever blended.** The blender

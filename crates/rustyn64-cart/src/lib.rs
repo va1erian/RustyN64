@@ -109,6 +109,27 @@ impl SaveType {
             Self::FlashRam => 128 * 1024,
         }
     }
+
+    /// The backend a homebrew game asks for in its header.
+    ///
+    /// The game code is then `ED` (`0x3C..0x3E`), and the upper half of the
+    /// version byte (`0x3F`) says which backend it is. That is a convention of
+    /// the `EverDrive`, which libdragon's `ed64romconfig` writes and ares reads
+    /// (`mia/medium/nintendo-64.cpp`). The two larger kinds of SRAM are not
+    /// modelled, and count as none.
+    #[must_use]
+    pub fn from_homebrew_header(rom: &[u8]) -> Self {
+        let Some([b'E', b'D', _, config]) = rom.get(0x3C..0x40) else {
+            return Self::None;
+        };
+        match config >> 4 {
+            1 => Self::Eeprom4k,
+            2 => Self::Eeprom16k,
+            3 => Self::Sram,
+            5 => Self::FlashRam,
+            _ => Self::None,
+        }
+    }
 }
 
 /// The CIC (boot-security copy-protection) lockout-chip variant.
@@ -248,15 +269,16 @@ pub struct RomHeader {
     pub title: [u8; 20],
     /// Cartridge serial / game code (0x3B..0x3F, e.g. `NSME`).
     pub game_code: [u8; 4],
-    /// Detected save backend (resolved via the per-game DB, not the header).
+    /// Detected save backend: what the header of a homebrew game says
+    /// ([`SaveType::from_homebrew_header`]). Others need the per-game DB.
     pub save_type: SaveType,
     /// CIC lockout-chip variant (resolved from the IPL3 checksum / DB).
     pub cic: Cic,
 }
 
 impl RomHeader {
-    /// Parse a normalized big-endian header. Skeleton: only the title / game
-    /// code are extracted; `save_type` + `cic` are DB-resolved elsewhere.
+    /// Parse a normalized big-endian header. Skeleton: the title, the game code
+    /// and what homebrew says of its saves.
     ///
     /// # Errors
     /// Returns [`CartError::ShortHeader`] if `rom` is shorter than 0x40 bytes.
@@ -273,7 +295,7 @@ impl RomHeader {
         Ok(Self {
             title,
             game_code,
-            save_type: SaveType::None,
+            save_type: SaveType::from_homebrew_header(rom),
             cic: Cic::from_ipl3(rom),
         })
     }
@@ -565,6 +587,26 @@ mod tests {
         assert_eq!(SaveType::Eeprom4k.size_bytes(), 512);
         assert_eq!(SaveType::FlashRam.size_bytes(), 128 * 1024);
         assert_eq!(SaveType::None.size_bytes(), 0);
+    }
+
+    #[test]
+    fn homebrew_says_how_it_saves() {
+        let saves = |code: [u8; 2], config: u8| {
+            let mut rom = alloc::vec![0u8; 0x1000];
+            rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+            rom[0x3C..0x3E].copy_from_slice(&code);
+            rom[0x3F] = config;
+            Cart::load(&rom).expect("loadable").save().len()
+        };
+        assert_eq!(saves(*b"ED", 0x10), 512);
+        assert_eq!(
+            saves(*b"ED", 0x32),
+            32 * 1024,
+            "the other bits are not for saves"
+        );
+        assert_eq!(saves(*b"ED", 0x50), 128 * 1024);
+        assert_eq!(saves(*b"ED", 0x40), 0);
+        assert_eq!(saves(*b"SM", 0x30), 0, "a version, and no homebrew");
     }
 
     #[test]
