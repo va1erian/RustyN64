@@ -3438,6 +3438,32 @@ mod pi_tests {
         );
     }
 
+    #[test]
+    fn a_second_controller_answers_once_it_is_plugged_in() {
+        const FRAME: u32 = 0x2000;
+        const REPLY: usize = FRAME as usize + 0x100;
+        let read = |plug: bool| {
+            let mut bus = Bus::new();
+            if plug {
+                bus.cart
+                    .pif_set_controllers_connected([true, true, false, false]);
+            }
+            bus.controllers[1] = 0x4000_0203;
+            // Two controllers are asked: { TX=1, RX=4, cmd=0x01, 4 reply bytes } each.
+            let frame = [1, 4, 1, 0, 0, 0, 0, 1, 4, 1, 0, 0, 0, 0, 0xFE];
+            bus.rdram[FRAME as usize..][..frame.len()].copy_from_slice(&frame);
+            bus.rdram[FRAME as usize + 63] = 1;
+            bus.write_u32(0x0480_0000, FRAME);
+            bus.write_u32(0x0480_0010, 0x1FC0_07C0);
+            bus.write_u32(0x0480_0000, REPLY as u32);
+            bus.write_u32(0x0480_0004, 0x1FC0_07C0);
+            let answer: [u8; 5] = [8, 10, 11, 12, 13].map(|at| bus.rdram[REPLY + at]);
+            answer
+        };
+        assert_eq!(read(true), [4, 0x40, 0, 2, 3]);
+        assert_eq!(read(false)[0], 0x84, "no device");
+    }
+
     /// **A controller read runs end to end through the SI joybus.** The CPU
     /// stages a joybus frame in RDRAM, DMAs it to PIF RAM (`SI_PIF_AD_WR64B`),
     /// then triggers the read (`SI_PIF_AD_RD64B`) — which makes the PIF execute

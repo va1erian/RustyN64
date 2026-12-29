@@ -433,6 +433,12 @@ impl Cart {
         self.pif.execute(controllers, &mut self.save);
     }
 
+    /// Set which controller ports have a device plugged in; port 1 only at power-on.
+    /// See [`pif::Pif::set_controllers_connected`].
+    pub const fn pif_set_controllers_connected(&mut self, connected: [bool; 4]) {
+        self.pif.set_controllers_connected(connected);
+    }
+
     /// Install the PIF boot ROM (IPL1/IPL2) for the real-PIF boot path.
     pub fn pif_load_boot_rom(&mut self, bytes: &[u8]) {
         self.pif.load_boot_rom(bytes);
