@@ -1884,6 +1884,11 @@ impl Bus {
     /// Bytes of buffer modeled — the suite writes in `0x200` chunks.
     pub const ISVIEWER_LEN: usize = 0x1000;
 
+    /// The most unread `ISViewer` text that is kept; what a guest writes beyond
+    /// it is dropped until [`Bus::take_isviewer_output`]. A host bound, not a
+    /// hardware one: a guest could otherwise fill the memory of the host.
+    pub const ISVIEWER_OUT_MAX: usize = 1 << 20;
+
     /// Is this address inside the `ISViewer` window?
     const fn is_isviewer(addr: u32) -> bool {
         addr >= Self::ISVIEWER_BASE && addr < Self::ISVIEWER_BASE + 0x20 + Self::ISVIEWER_LEN as u32
@@ -1899,6 +1904,12 @@ impl Bus {
     #[must_use]
     pub fn isviewer_output(&self) -> &[u8] {
         &self.isviewer_out
+    }
+
+    /// Take what the guest has written to the `ISViewer` channel since the last
+    /// call. A host that shows the text as it comes uses this one.
+    pub fn take_isviewer_output(&mut self) -> alloc::vec::Vec<u8> {
+        core::mem::take(&mut self.isviewer_out)
     }
 
     /// Text the guest has pushed through the EMUX `xlog` channel.
@@ -2459,7 +2470,9 @@ impl CpuBus for Bus {
             let n = (val as usize).min(Self::ISVIEWER_LEN);
             let base = (Self::ISVIEWER_BUF - Self::ISVIEWER_BASE) as usize;
             let bytes = &self.isviewer[base..base + n];
-            self.isviewer_out.extend_from_slice(bytes);
+            // A guest can publish in a tight loop, so an unread channel is bounded.
+            let room = Self::ISVIEWER_OUT_MAX.saturating_sub(self.isviewer_out.len());
+            self.isviewer_out.extend_from_slice(&bytes[..n.min(room)]);
             return;
         }
         if Self::is_isviewer(addr) {
@@ -3505,6 +3518,21 @@ mod pi_tests {
         let mut bus = Bus::new();
         bus.write_u32(Bus::ISVIEWER_WRITE_LEN, 0xFFFF_FFFF);
         assert_eq!(bus.isviewer_output().len(), Bus::ISVIEWER_LEN);
+    }
+
+    /// A guest that prints forever must not fill the host's memory, and is heard
+    /// again once the text was taken.
+    #[test]
+    fn unread_isviewer_text_is_bounded_and_can_be_taken() {
+        let mut bus = Bus::new();
+        for _ in 0..=Bus::ISVIEWER_OUT_MAX / Bus::ISVIEWER_LEN {
+            bus.write_u32(Bus::ISVIEWER_WRITE_LEN, Bus::ISVIEWER_LEN as u32);
+        }
+        assert_eq!(bus.take_isviewer_output().len(), Bus::ISVIEWER_OUT_MAX);
+        assert!(bus.isviewer_output().is_empty());
+        bus.write_u32(Bus::ISVIEWER_BUF, u32::from_be_bytes(*b"new\n"));
+        bus.write_u32(Bus::ISVIEWER_WRITE_LEN, 4);
+        assert_eq!(bus.take_isviewer_output(), b"new\n");
     }
 
     /// **The RI register block round-trips.** Eight registers at

@@ -559,6 +559,14 @@ This applies standalone and combined with the depth test. Validated by a hand-co
 
 - **Decode.** `decode_texture` reads the 8-word texture block (`S`/`T` base + per-x/per-major-edge
   deltas, `s16.16`; `W` is the deferred perspective term) into `TexSetup`.
+- **Align to the edge.** Depth, shade and `S`/`T`/`W` are values *on* the major edge, while pixels are
+  sampled at whole columns. `row_start` therefore takes back the edge's fraction of a pixel (`xfrac`,
+  in 256ths) times the per-x delta. When the major edge leans away from the span
+  (`flip == sign(DxHDy)`), the attributes are latched at the last quarter-scanline (`latch_diff`,
+  parallel-rdp's `do_offset`). COPY mode does neither fraction step. The lowest bit of every edge
+  coefficient is ignored. All of it follows parallel-rdp `span_setup.comp` and `decode_triangle_setup`,
+  and is validated by `crates/rustyn64-test-harness/tests/rdp_parallel_rdp.rs`, a perspective scene of
+  42 triangles as ares v148 draws it.
 - **Sample and combine.** `interpolate_st` gives the per-pixel texture coordinate
   (perspective-correct when `persp_tex_en` is set — see *Perspective-correct texturing* below);
   `combined_color` samples the command's **base tile** via `sample_texel` (the tile

@@ -226,16 +226,39 @@ const fn combine_dz(dz: i32) -> i32 {
     if m >= 0 { 1 << m } else { 0 }
 }
 
+/// What an attribute moves by when it is latched at the **last** quarter-scanline
+/// rather than the first (`do_offset`, ParaLLEl-RDP `span_setup.comp`): three
+/// quarters of a step along the major edge, less three quarters of a step down.
+/// The caller moves the interpolation origin `major_x` along with it.
+const fn latch_diff(de: i32, dy: i32) -> i32 {
+    let (de, dy) = (de & !0x1ff, dy & !0x1ff);
+    de.wrapping_sub(de >> 2)
+        .wrapping_sub(dy)
+        .wrapping_add(dy >> 2)
+}
+
+/// An attribute at the start of a scanline, aligned to the whole pixel that holds
+/// the major edge (ParaLLEl-RDP `span_setup.comp`). `scan` is its value *on* the
+/// edge; `xfrac` is how far into that pixel the edge lies, in 256ths. Without the
+/// `xfrac` step every attribute is off by up to one pixel's `dx`, differently on
+/// each scanline.
+const fn row_start(scan: i32, diff: i32, dx: i32, major_x: i64) -> i32 {
+    let xfrac = ((major_x >> 8) & 0xff) as i32;
+    (scan & !0x1ff)
+        .wrapping_add(diff)
+        .wrapping_sub(xfrac.wrapping_mul((dx >> 8) & !1))
+        & !0x3ff
+}
+
 /// Interpolate the per-pixel depth (18-bit UNORM, `0..=0x3_FFFF`) for pixel
 /// `(x, y)` from the triangle's z-coefficients — a faithful port of ParaLLEl-RDP's
-/// `interpolate_z` (`interpolation.h`) for the full-coverage, `do_offset == false`
-/// case (sub-pixel coverage snapping is the deferred R-9 residual).
+/// `interpolate_z` (`interpolation.h`) for the full-coverage case (sub-pixel
+/// coverage snapping is the deferred R-9 residual).
 ///
-/// `z_base`/`dzdx`/`dzde` are the `s15.16` z-coefficient and its per-x / per-major-
-/// edge deltas; `major_x` is the `s15.16` major-edge x at this scanline (its
-/// integer part is the interpolation origin, its `xfrac` aligns to the edge);
-/// `y_base` is the top scanline. 32-bit wrapping matches the reference's `int`
-/// arithmetic; the final `clamp_z` bounds the result to the depth range.
+/// `major_x` is the `s15.16` major-edge x at this scanline (its integer part is the
+/// interpolation origin, [`row_start`] aligns to its fraction); `y_base` is the top
+/// scanline. 32-bit wrapping matches the reference's `int` arithmetic; the final
+/// `clamp_z` bounds the result to the depth range.
 #[allow(
     clippy::cast_possible_truncation,
     reason = "major_x fields and the clamped result are within range for the casts"
@@ -244,49 +267,35 @@ const fn combine_dz(dz: i32) -> i32 {
     clippy::similar_names,
     reason = "dzdx / dzde are the N64 RDP's own z-coefficient names"
 )]
-fn interpolate_z(
-    z_base: i32,
-    dzdx: i32,
-    dzde: i32,
-    major_x: i64,
-    y: i32,
-    y_base: i32,
-    x: i32,
-) -> i32 {
+fn interpolate_z(z: &ZTriSetup, major_x: i64, y: i32, y_base: i32, x: i32) -> i32 {
     let base_x = (major_x >> 16) as i32;
-    let xfrac = ((major_x >> 8) & 0xff) as i32;
-    let mut z = z_base.wrapping_add(dzde.wrapping_mul(y.wrapping_sub(y_base)));
-    z = ((z & !0x1ff).wrapping_sub(xfrac.wrapping_mul((dzdx >> 8) & !1))) & !0x3ff;
-    z = z.wrapping_add(dzdx.wrapping_mul(x.wrapping_sub(base_x)));
+    let scan = z
+        .z_base
+        .wrapping_add(z.dzde.wrapping_mul(y.wrapping_sub(y_base)));
+    let depth = row_start(scan, z.diff, z.dzdx, major_x)
+        .wrapping_add(z.dzdx.wrapping_mul(x.wrapping_sub(base_x)));
     // Snap (full coverage: the first-subpixel xoff/yoff terms are 0).
-    let snapped = ((z >> 10) << 2) >> 5;
+    let snapped = ((depth >> 10) << 2) >> 5;
     snapped.clamp(0, 0x3_FFFF)
 }
 
 /// Interpolate the per-pixel shade color for pixel `(x, y)` from a triangle's
 /// shade coefficients — a port of ParaLLEl-RDP's `interpolate_rgba`
-/// (`interpolation.h`) for the full-coverage case. `base`/`dx`/`de` are the `s15.16`
-/// RGBA base and its per-x / per-major-edge deltas; `base_x` is the major-edge x
-/// integer at this scanline. Each channel: walk the scanline base by `de`, add the
-/// per-x `dx` term (masked `& ~0x1f`), snap `>> 14 << 2 >> 4`, and clamp to a byte.
+/// (`interpolation.h`) for the full-coverage case. Each channel: walk the scanline
+/// base by `de`, align it to the whole pixel ([`row_start`]), add the per-x `dx` term
+/// (masked `& ~0x1f`), snap `>> 14 << 2 >> 4`, and clamp to a byte.
 #[allow(
     clippy::cast_possible_truncation,
     reason = "base_x derives from the s15.16 major-edge x, in range for the cast"
 )]
-fn interpolate_shade(
-    base: &[i32; 4],
-    dx: &[i32; 4],
-    de: &[i32; 4],
-    major_x: i64,
-    y: i32,
-    y_base: i32,
-    x: i32,
-) -> [u8; 4] {
+fn interpolate_shade(shade: &ShadeSetup, major_x: i64, y: i32, y_base: i32, x: i32) -> [u8; 4] {
     let base_x = (major_x >> 16) as i32;
     let mut out = [0u8; 4];
     for (c, o) in out.iter_mut().enumerate() {
-        let scan = base[c].wrapping_add(de[c].wrapping_mul(y.wrapping_sub(y_base)));
-        let v = scan.wrapping_add((dx[c] & !0x1f).wrapping_mul(x.wrapping_sub(base_x)));
+        let dx = shade.dx[c];
+        let scan = shade.base[c].wrapping_add(shade.de[c].wrapping_mul(y.wrapping_sub(y_base)));
+        let v = row_start(scan, shade.diff[c], dx, major_x)
+            .wrapping_add((dx & !0x1f).wrapping_mul(x.wrapping_sub(base_x)));
         // The snap is done in i16, matching the oracle's `i16x4(rgba >> 14)` cast
         // (`interpolation.h`) — the truncation to 16 bits is part of the hardware
         // result, and it keeps the `<< 2` off the i32 sign bit.
@@ -298,7 +307,8 @@ fn interpolate_shade(
 
 /// The raw `S`/`T`/`W` accumulators for pixel `(x, y)`, **before** the `>> 16` and
 /// the (non-)perspective divide: walk the `s16.16` `S`/`T`/`W` by `de` down the
-/// scanline and `dx` across (`interpolation.h`).
+/// scanline, align them to the whole pixel ([`row_start`]) and step by `dx` across
+/// (`interpolation.h`).
 ///
 /// Kept separate from [`divide_stw`] so the LOD (R-13) can tap this same
 /// accumulator and step it by `dx`/`dy` without re-deriving the scanline walk;
@@ -312,7 +322,8 @@ fn interpolate_stw_raw(tex: &TexSetup, major_x: i64, y: i32, y_base: i32, x: i32
     let mut stw = [0i32; 3];
     for (c, o) in stw.iter_mut().enumerate() {
         let scan = tex.base[c].wrapping_add(tex.de[c].wrapping_mul(y.wrapping_sub(y_base)));
-        *o = scan.wrapping_add((tex.dx[c] & !0x1f).wrapping_mul(x.wrapping_sub(base_x)));
+        *o = row_start(scan, tex.diff[c], tex.dx[c], major_x)
+            .wrapping_add((tex.dx[c] & !0x1f).wrapping_mul(x.wrapping_sub(base_x)));
     }
     stw
 }
@@ -1201,7 +1212,8 @@ pub struct DepthResult {
 }
 
 /// The decoded per-triangle depth setup for the per-pixel path: the `s15.16`
-/// z-coefficient and its per-x / per-major-edge deltas, plus the primitive `dz`
+/// z-coefficient and its per-x / per-major-edge / per-y deltas, the [`latch_diff`]
+/// (zero unless the triangle is latched late), plus the primitive `dz`
 /// (linear) and `dz_compressed` (4-bit stored form) for the test and writeback.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 #[allow(
@@ -1212,18 +1224,22 @@ struct ZTriSetup {
     z_base: i32,
     dzdx: i32,
     dzde: i32,
+    dzdy: i32,
+    diff: i32,
     dz: i32,
     dz_compressed: i32,
 }
 
 /// The decoded per-triangle shade setup for the per-pixel path: the `s15.16` RGBA
-/// base color (at the top vertex) and its per-x (`dx`) and per-major-edge (`de`)
-/// deltas. The per-scanline `dy` term (sub-pixel snap) is part 2c.
+/// base color (at the top vertex), its per-x (`dx`), per-major-edge (`de`) and per-y
+/// (`dy`) deltas, and the [`latch_diff`] of each channel (zero unless latched late).
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 struct ShadeSetup {
     base: [i32; 4],
     dx: [i32; 4],
     de: [i32; 4],
+    dy: [i32; 4],
+    diff: [i32; 4],
 }
 
 /// The decoded per-triangle texture setup: `S`/`T`/`W` (`W` for the perspective
@@ -1238,6 +1254,25 @@ struct TexSetup {
     /// major-edge step the scanline walk uses), this is the true vertical
     /// gradient the **LOD** needs for its second delta pair (R-13).
     dy: [i32; 3],
+    /// The [`latch_diff`] of each (zero unless the triangle is latched late).
+    diff: [i32; 3],
+}
+
+/// Give every present attribute its [`latch_diff`] (a triangle with `do_offset`).
+fn latch_late(
+    z: &mut Option<ZTriSetup>,
+    shade: &mut Option<ShadeSetup>,
+    tex: &mut Option<TexSetup>,
+) {
+    if let Some(z) = z {
+        z.diff = latch_diff(z.dzde, z.dzdy);
+    }
+    if let Some(s) = shade {
+        s.diff = core::array::from_fn(|c| latch_diff(s.de[c], s.dy[c]));
+    }
+    if let Some(s) = tex {
+        s.diff = core::array::from_fn(|c| latch_diff(s.de[c], s.dy[c]));
+    }
 }
 
 /// Unpack an RGBA8888 register word into `[r, g, b, a]` bytes.
@@ -2410,30 +2445,36 @@ impl Rdp {
         // Omitting this advanced every edge 4× too fast (ledger R-14, caught by the
         // T-33-005 conformance gate against Angrylion). The arithmetic shift rounds
         // a negative slope toward −∞, matching the hardware (`fill_tri_neg_16`).
+        //
+        // The lowest bit of every edge coefficient is ignored (parallel-rdp
+        // `decode_triangle_setup`: "The lower bit is ignored").
         let xl = sext(
             bus.rdram_read_u32(cmd_base.wrapping_add(8)) & 0x0FFF_FFFF,
             28,
-        );
+        ) & !1;
         let dxldy = sext(
             bus.rdram_read_u32(cmd_base.wrapping_add(12)) & 0x3FFF_FFFF,
             30,
-        ) >> SUB_SCANLINE_SHIFT;
+        ) >> SUB_SCANLINE_SHIFT
+            & !1;
         let xh = sext(
             bus.rdram_read_u32(cmd_base.wrapping_add(16)) & 0x0FFF_FFFF,
             28,
-        );
+        ) & !1;
         let dxhdy = sext(
             bus.rdram_read_u32(cmd_base.wrapping_add(20)) & 0x3FFF_FFFF,
             30,
-        ) >> SUB_SCANLINE_SHIFT;
+        ) >> SUB_SCANLINE_SHIFT
+            & !1;
         let xm = sext(
             bus.rdram_read_u32(cmd_base.wrapping_add(24)) & 0x0FFF_FFFF,
             28,
-        );
+        ) & !1;
         let dxmdy = sext(
             bus.rdram_read_u32(cmd_base.wrapping_add(28)) & 0x3FFF_FFFF,
             30,
-        ) >> SUB_SCANLINE_SHIFT;
+        ) >> SUB_SCANLINE_SHIFT
+            & !1;
 
         // Scissor in integer pixels (u10.2 -> pixel).
         let sx0 = i32::from(self.scissor_ulx) >> 2;
@@ -2450,7 +2491,7 @@ impl Rdp {
         // carries z-coefficients (bit 56, the opcode's low bit) and `Set Other
         // Modes` enables the depth test or update. The z-suffix follows the 4-word
         // base plus the shade (bit 58) and texture (bit 57) blocks, in that order.
-        let z_setup = if self.other_modes.z_compare_en || self.other_modes.z_update_en {
+        let mut z_setup = if self.other_modes.z_compare_en || self.other_modes.z_update_en {
             Self::decode_triangle_z(hi, cmd_base, bus)
         } else {
             None
@@ -2458,10 +2499,19 @@ impl Rdp {
         // Shade block (bit 58): when present, the pixel color comes from the
         // combiner fed the interpolated shade, not the FILL register (T-33-004
         // PR-B 2b — the first shaded triangle).
-        let shade_setup = Self::decode_shade(hi, cmd_base, bus);
+        let mut shade_setup = Self::decode_shade(hi, cmd_base, bus);
         // Texture block (bit 57): the combiner samples tile 0 at the interpolated
         // (non-perspective) coordinate. The perspective divide is a later slice.
-        let tex_setup = Self::decode_texture(hi, cmd_base, bus);
+        let mut tex_setup = Self::decode_texture(hi, cmd_base, bus);
+        // `do_offset` (parallel-rdp `decode_triangle_setup`): with a major edge that
+        // leans away from the span, the attributes are latched at the last
+        // quarter-scanline. The sign is bit 31 of the raw word, not of `dxhdy`.
+        let slope_negative = bus.rdram_read_u32(cmd_base.wrapping_add(20)) >> 31 != 0;
+        let latched_late = flip == slope_negative;
+        if latched_late {
+            latch_late(&mut z_setup, &mut shade_setup, &mut tex_setup);
+        }
+        let latch_sub = if latched_late { 3 } else { 0 };
         // **The CYCLE TYPE decides the path, not the presence of a shade block**
         // (ledger R-21's still-open half, now closed). A *flat* triangle — one
         // with no shade and no texture coefficients — used to fall through to
@@ -2555,8 +2605,13 @@ impl Rdp {
                 .color_image
                 .wrapping_add((line as u32).wrapping_mul(stride));
             // The major-edge x at this scanline (s15.16), the interpolation origin
-            // shared by the depth and shade interpolators.
-            let major_x = i64::from(xh) + i64::from(line * 4 - yh_base) * i64::from(dxhdy);
+            // shared by the depth, shade and texture interpolators. COPY mode does
+            // not align to the edge's fraction (`skip_xfrac`).
+            let mut major_x =
+                i64::from(xh) + i64::from(line * 4 + latch_sub - yh_base) * i64::from(dxhdy);
+            if self.other_modes.cycle_type == CYCLE_TYPE_COPY {
+                major_x &= !0xffff;
+            }
             if let Some(z) = z_setup {
                 let cov = if subpixel {
                     Some((&xleft, &xright))
@@ -2654,9 +2709,8 @@ impl Rdp {
         let z_base = bus.rdram_read_u32(za) as i32;
         let dzdx = bus.rdram_read_u32(za.wrapping_add(4)) as i32;
         let dzde = bus.rdram_read_u32(za.wrapping_add(8)) as i32;
-        // `dzdy` (za + 12) is the 4th z-suffix word; it feeds only the sub-pixel
-        // snap (part 2c), so the per-scanline path here uses `dzde` and leaves it.
-        //
+        // The 4th z-suffix word; it feeds only the late latch (`latch_diff`).
+        let dzdy = bus.rdram_read_u32(za.wrapping_add(12)) as i32;
         // Primitive dz for the stored value and the test tolerance: the integer
         // depth gradient (first cut — the exact setup derivation is R-9/R-12).
         // `saturating_abs` avoids the `i32::MIN.abs()` overflow panic on the
@@ -2666,6 +2720,8 @@ impl Rdp {
             z_base,
             dzdx,
             dzde,
+            dzdy,
+            diff: 0,
             dz,
             dz_compressed: dz_compress(dz).min(0xf),
         })
@@ -2706,6 +2762,7 @@ impl Rdp {
                 |iw: u32, fw: u32| ((field(iw, ch, 0xFFFF) << 16) | field(fw, ch, 0xFFFF)) as i32;
             shade.dx[ch] = assemble(1, 3);
             shade.de[ch] = assemble(4, 6);
+            shade.dy[ch] = assemble(5, 7);
         }
         Some(shade)
     }
@@ -2819,7 +2876,7 @@ impl Rdp {
             tex.base[c] = assemble(0, 2, c); // int word 0, frac word 2
             tex.dx[c] = assemble(1, 3, c); // per-x
             tex.de[c] = assemble(4, 6, c); // per-major-edge
-            tex.dy[c] = assemble(5, 7, c); // per-y (LOD only)
+            tex.dy[c] = assemble(5, 7, c); // per-y (LOD and the late latch)
         }
         Some(tex)
     }
@@ -2939,8 +2996,7 @@ impl Rdp {
             ..CombinerInputs::default()
         };
         if let Some(shade) = shade {
-            inp.shade =
-                interpolate_shade(&shade.base, &shade.dx, &shade.de, major_x, line, y_base, x);
+            inp.shade = interpolate_shade(shade, major_x, line, y_base, x);
         }
         if let Some(tex) = tex {
             let persp = self.other_modes.persp_tex_en;
@@ -3169,7 +3225,7 @@ impl Rdp {
                 },
                 None => None,
             };
-            let z_px = interpolate_z(z.z_base, z.dzdx, z.dzde, major_x, line, y_base, x);
+            let z_px = interpolate_z(z, major_x, line, y_base, x);
             let xu = x as u32;
             let (mem_z, mem_dz) = self.zbuffer_read(xu, yu, bus);
             let dinp = DepthInputs {
@@ -6686,10 +6742,48 @@ mod tests {
     /// `>> 10 << 2 >> 5` snap folds to `0x20`.
     #[test]
     fn interpolate_z_matches_hand_computed() {
-        assert_eq!(interpolate_z(0x0800_0000, 0, 0, 0, 0, 0, 0), 0x4000);
-        assert_eq!(interpolate_z(0, 0x0001_0000, 0, 0, 0, 0, 4), 0x20);
+        let at = |z_base, dzdx, major_x, x| {
+            let z = ZTriSetup {
+                z_base,
+                dzdx,
+                ..ZTriSetup::default()
+            };
+            interpolate_z(&z, major_x, 0, 0, x)
+        };
+        assert_eq!(at(0x0800_0000, 0, 0, 0), 0x4000);
+        assert_eq!(at(0, 0x0001_0000, 0, 4), 0x20);
         // A negative (below-near-plane) depth clamps to 0.
-        assert_eq!(interpolate_z(-0x0001_0000, 0, 0, 0, 0, 0, 0), 0);
+        assert_eq!(at(-0x0001_0000, 0, 0, 0), 0);
+    }
+
+    /// **Shade and texture are aligned to where in a pixel the major edge lies.**
+    /// The edge is at x = 2.5 and the value there is 100 with 8 more for each pixel,
+    /// so the whole pixel left of it holds 96 and pixel 4 holds 112. Without the
+    /// `xfrac` step they would be 100 and 116.
+    #[test]
+    fn attributes_are_aligned_to_the_fraction_of_the_edge() {
+        let edge = 0x2_8000;
+        let shade = ShadeSetup {
+            base: [100 << 16; 4],
+            dx: [8 << 16; 4],
+            ..ShadeSetup::default()
+        };
+        assert_eq!(interpolate_shade(&shade, edge, 0, 0, 2), [96; 4]);
+        assert_eq!(interpolate_shade(&shade, edge, 0, 0, 4), [112; 4]);
+        let tex = TexSetup {
+            base: [100 << 16; 3],
+            dx: [8 << 16; 3],
+            ..TexSetup::default()
+        };
+        assert_eq!(interpolate_stw_raw(&tex, edge, 0, 0, 4), [112 << 16; 3]);
+    }
+
+    /// **The late latch moves by three quarters of the edge step, less three
+    /// quarters of the step down**: 0.75 * (12 - 4) = 6.
+    #[test]
+    fn latch_diff_is_three_quarters_of_what_the_edge_adds() {
+        assert_eq!(latch_diff(12 << 16, 4 << 16), 6 << 16);
+        assert_eq!(latch_diff(4 << 16, 4 << 16), 0);
     }
 
     /// **A Z-buffered triangle occludes a farther one and yields to a nearer one.**
@@ -6792,7 +6886,7 @@ mod tests {
         assert_eq!(shade.dx, [0; 4]);
         assert_eq!(shade.de, [0; 4]);
         assert_eq!(
-            interpolate_shade(&shade.base, &shade.dx, &shade.de, 0, 0, 0, 0),
+            interpolate_shade(&shade, 0, 0, 0, 0),
             [100, 150, 200, 255],
             "flat base interpolates to the byte color"
         );

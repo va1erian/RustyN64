@@ -8,6 +8,17 @@ All notable changes to RustyN64 are documented here. The format is based on
 
 ### Fixed
 
+- **Textures and shading swam by up to a pixel along every slanted edge.** Shade and
+  `S`/`T`/`W` were not aligned to where in a pixel the major edge lies (`xfrac`; depth was),
+  the late latch of edges that lean away from the span (`do_offset`) was missing for all
+  attributes, and the lowest bit of the edge coefficients was not dropped. In a 320x240
+  homebrew scene **11,054 of 76,800** pixels differed from parallel-rdp (ares v148); now
+  **none** does. The Angrylion vectors did not catch it: they match before and after.
+  See `docs/rdp.md`.
+
+- **A guest that prints to the `ISViewer` forever no longer fills the host's memory.** At
+  most 1 MiB of unread text is kept, and the new `Bus::take_isviewer_output` takes it.
+
 - **Audio chopped rather than played, because the frontend offered the device
   `fps / 60` of what it consumes and silence for the rest.** With the core at
   ~8.5 FPS that is 14.2% — measured, at the device: **0 of 469** callbacks were
