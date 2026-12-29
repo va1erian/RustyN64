@@ -1258,6 +1258,20 @@ struct TexSetup {
     diff: [i32; 3],
 }
 
+/// Where the edges of a triangle or a rectangle go, those of a rectangle upright.
+struct Edges {
+    /// Whether the major edge is on the left.
+    flip: bool,
+    /// The quarter-scanline at which the attributes are taken.
+    latch_sub: i32,
+    /// `yh`, `ym` and `yl` in `s11.2`.
+    y: [i32; 3],
+    /// `xh`, `xm` and `xl` in `s11.16`.
+    x: [i32; 3],
+    /// How far each of those goes in a quarter-scanline.
+    slopes: [i32; 3],
+}
+
 /// Give every present attribute its [`latch_diff`] (a triangle with `do_offset`).
 fn latch_late(
     z: &mut Option<ZTriSetup>,
@@ -2252,8 +2266,9 @@ impl Rdp {
         }
     }
 
-    /// Apply a `Texture Rectangle` (0x24) / `Flip` (0x25) in **COPY mode**: blit a
-    /// tile into the color image. Word 0 carries the screen rectangle (`u10.2`)
+    /// Apply a `Texture Rectangle` (0x24) / `Flip` (0x25). In 1- and 2-cycle mode it is
+    /// drawn as a triangle is ([`Self::texture_rectangle_drawn`]); in **COPY mode** it
+    /// blits a tile into the color image. Word 0 carries the screen rectangle (`u10.2`)
     /// and the tile; word 1 (read from `cmd_base`) carries the texture start
     /// (`S`/`T`, `s10.5`) and the per-pixel increments (`DsDx`/`DtDy`, `s5.10`).
     ///
@@ -2287,6 +2302,10 @@ impl Rdp {
         bus: &mut B,
         flip: bool,
     ) {
+        if self.other_modes.cycle_type < CYCLE_TYPE_COPY {
+            self.texture_rectangle_drawn([hi, lo], cmd_base, bus, flip);
+            return;
+        }
         // Word 0: screen rectangle (u10.2) + tile index.
         let xl = (hi >> 12) & 0xFFF;
         let yl = hi & 0xFFF;
@@ -2410,12 +2429,6 @@ impl Rdp {
         reason = "the rasterizer's edge decode, span walk, and the flat/shaded/depth render paths are one tightly-coupled unit; splitting further would fragment the shared setup"
     )]
     fn triangle_fill<B: VideoBus>(&mut self, hi: u32, lo: u32, cmd_base: u32, bus: &mut B) {
-        let Some(bpp) = self.color_image_bpp() else {
-            return;
-        };
-        if self.color_image_width == 0 {
-            return;
-        }
         let flip = hi >> 23 & 1 != 0;
         // The primitive's base tile (bits 50:48 of the command = `hi` bits 18:16;
         // `(ewdata[0] >> 16) & 7` in Angrylion `rasterizer.c`). Selects the tile
@@ -2428,12 +2441,9 @@ impl Rdp {
         let yl = sext(hi & 0x3FFF, 14);
         let mut ym = sext(lo >> 16 & 0x3FFF, 14);
         let yh = sext(lo & 0x3FFF, 14);
-        if yl <= yh {
-            return; // degenerate
-        }
         // The triangle setup guarantees yh <= ym <= yl (sorted vertices); clamp
         // malformed input into range so the M/L edge split stays well-defined.
-        ym = ym.clamp(yh, yl);
+        ym = ym.clamp(yh, yl.max(yh));
         // Edge coefficients: words 1 (L), 2 (H major), 3 (M).
         //
         // The slopes `dx?dy` are `s13.16` **dx per pixel-row** (N64brew *…/Commands*
@@ -2476,17 +2486,6 @@ impl Rdp {
         ) >> SUB_SCANLINE_SHIFT
             & !1;
 
-        // Scissor in integer pixels (u10.2 -> pixel).
-        let sx0 = i32::from(self.scissor_ulx) >> 2;
-        let sx1 = i32::from(self.scissor_lrx) >> 2;
-        let sy0 = i32::from(self.scissor_uly) >> 2;
-        let sy1 = i32::from(self.scissor_lry) >> 2;
-        let start_line = (yh >> 2).max(sy0);
-        let end_line = ((yl - 1) >> 2).min(sy1 - 1);
-        let yh_base = yh & !3;
-        let width = i32::from(self.color_image_width);
-        let stride = (width as u32).wrapping_mul(bpp);
-
         // Per-pixel depth path (T-33-004 PR-B part 2a): active when the command
         // carries z-coefficients (bit 56, the opcode's low bit) and `Set Other
         // Modes` enables the depth test or update. The z-suffix follows the 4-word
@@ -2511,7 +2510,60 @@ impl Rdp {
         if latched_late {
             latch_late(&mut z_setup, &mut shade_setup, &mut tex_setup);
         }
-        let latch_sub = if latched_late { 3 } else { 0 };
+        let edges = Edges {
+            flip,
+            latch_sub: if latched_late { 3 } else { 0 },
+            y: [yh, ym, yl],
+            x: [xh, xm, xl],
+            slopes: [dxhdy, dxmdy, dxldy],
+        };
+        self.draw_primitive(&edges, base_tile, z_setup, shade_setup, tex_setup, bus);
+    }
+
+    /// Draw the pixels between the edges of a triangle or a textured rectangle.
+    #[allow(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        clippy::needless_pass_by_ref_mut,
+        clippy::similar_names
+    )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the span walk and the flat/shaded/depth render paths are one tightly-coupled unit; splitting further would fragment the shared setup"
+    )]
+    fn draw_primitive<B: VideoBus>(
+        &self,
+        edges: &Edges,
+        base_tile: usize,
+        z_setup: Option<ZTriSetup>,
+        shade_setup: Option<ShadeSetup>,
+        tex_setup: Option<TexSetup>,
+        bus: &mut B,
+    ) {
+        let Some(bpp) = self.color_image_bpp() else {
+            return;
+        };
+        let &Edges {
+            flip,
+            latch_sub,
+            y: [yh, ym, yl],
+            x: [xh, xm, xl],
+            slopes: [dxhdy, dxmdy, dxldy],
+        } = edges;
+        if self.color_image_width == 0 || yl <= yh {
+            return;
+        }
+        // Scissor in integer pixels (u10.2 -> pixel).
+        let sx0 = i32::from(self.scissor_ulx) >> 2;
+        let sx1 = i32::from(self.scissor_lrx) >> 2;
+        let sy0 = i32::from(self.scissor_uly) >> 2;
+        let sy1 = i32::from(self.scissor_lry) >> 2;
+        let start_line = (yh >> 2).max(sy0);
+        let end_line = ((yl - 1) >> 2).min(sy1 - 1);
+        let yh_base = yh & !3;
+        let width = i32::from(self.color_image_width);
+        let stride = (width as u32).wrapping_mul(bpp);
+
         // **The CYCLE TYPE decides the path, not the presence of a shade block**
         // (ledger R-21's still-open half, now closed). A *flat* triangle — one
         // with no shade and no texture coefficients — used to fall through to
@@ -2684,6 +2736,44 @@ impl Rdp {
                 }
             }
         }
+    }
+
+    /// A textured rectangle in 1- or 2-cycle mode: a triangle whose edges are upright, and
+    /// whose texture goes `DsDx` a column and `DtDy` a row (`Flip` swaps them). After
+    /// parallel-rdp `CommandProcessor::op_texture_rectangle`, whose edges have one
+    /// fraction bit less than ours.
+    fn texture_rectangle_drawn<B: VideoBus>(
+        &self,
+        [hi, lo]: [u32; 2],
+        cmd_base: u32,
+        bus: &mut B,
+        flip: bool,
+    ) {
+        let coordinate = |word: u32, shift: u32| sext(word >> shift & 0xFFF, 13);
+        let [right, left] = [hi, lo].map(|word| coordinate(word, 12) << 14);
+        let [bottom, top] = [hi, lo].map(|word| coordinate(word, 0));
+        let start = bus.rdram_read_u32(cmd_base.wrapping_add(8));
+        let step = bus.rdram_read_u32(cmd_base.wrapping_add(12));
+        let [along_s, along_t] = [step >> 16, step].map(|step| sext16(step) << 11);
+        let mut tex = TexSetup {
+            base: [sext16(start >> 16) << 16, sext16(start) << 16, 0],
+            ..TexSetup::default()
+        };
+        let [across, down] = if flip {
+            [[0, along_t, 0], [along_s, 0, 0]]
+        } else {
+            [[along_s, 0, 0], [0, along_t, 0]]
+        };
+        (tex.dx, tex.de, tex.dy) = (across, down, down);
+        let edges = Edges {
+            flip: true,
+            latch_sub: 0,
+            y: [top, bottom, bottom],
+            x: [left, right, right],
+            slopes: [0; 3],
+        };
+        let tile = (lo >> 24 & 7) as usize;
+        self.draw_primitive(&edges, tile, None, None, Some(tex), bus);
     }
 
     /// Decode the z-coefficient suffix of a `Fill Triangle` — present when bit 56
@@ -5796,6 +5886,7 @@ mod tests {
             dp_raised: false,
         };
         let mut rdp = Rdp::new();
+        rdp.other_modes.cycle_type = CYCLE_TYPE_COPY;
         // Load the texture into TMEM (tile 0: 16-bit, line 1).
         rdp.tex_image_size = 2;
         rdp.tex_image_width = 4;
@@ -5871,6 +5962,48 @@ mod tests {
             bus.mem[0x200..0x210].iter().all(|&b| b == 0),
             "8-bit target draws nothing"
         );
+    }
+
+    /// Outside COPY mode a textured rectangle goes through the combiner, starts at any
+    /// texel, and leaves out its last column and row.
+    #[test]
+    fn texture_rectangle_draws_in_one_cycle_mode() {
+        let texels: [u16; 8] = [
+            0x0843, 0x1085, 0x18C7, 0x2109, 0x294B, 0x318D, 0x39CF, 0x4211,
+        ];
+        let mut mem = alloc::vec![0u8; 0x400];
+        for (i, texel) in texels.iter().enumerate() {
+            mem[0x100 + i * 2..][..2].copy_from_slice(&texel.to_be_bytes());
+        }
+        // From the second texel on, and one texel a pixel.
+        mem[0x308..0x30C].copy_from_slice(&0x0020_0000u32.to_be_bytes());
+        mem[0x30C..0x310].copy_from_slice(&0x0400_0400u32.to_be_bytes());
+        let mut bus = SliceBus {
+            mem,
+            dp_raised: false,
+        };
+        let mut rdp = Rdp::new();
+        rdp.tex_image_size = 2;
+        rdp.tex_image_width = 4;
+        rdp.tex_image_addr = 0x100;
+        rdp.tiles[0].size = 2;
+        rdp.tiles[0].line = 1;
+        rdp.load_tile(0x0000_0000, 0x0000_C004, &bus);
+        rdp.color_image_size = 2;
+        rdp.color_image_width = 4;
+        rdp.color_image = 0x200;
+        rdp.scissor_lrx = 4 << 2;
+        rdp.scissor_lry = 2 << 2;
+        // The combiner passes the texel: (0 - 0) * 0 + TEXEL0 for color and alpha.
+        rdp.dispatch(0x3C, 0x3CFF_FFFF, 0xFFFC_F279, 0, &mut bus);
+        rdp.dispatch(0x2F, 0x2F00_00F0, 0, 0, &mut bus);
+        // Three columns and one row of the image of 4x2.
+        rdp.dispatch(OP_TEXTURE_RECTANGLE, 3 << 14 | 1 << 2, 0, 0x300, &mut bus);
+        let drawn = |i: usize| u16::from_be_bytes([bus.mem[0x200 + i * 2], bus.mem[0x201 + i * 2]]);
+        for i in 0..3 {
+            assert_eq!(drawn(i) >> 1, texels[i + 1] >> 1, "pixel {i}");
+        }
+        assert_eq!([drawn(3), drawn(4)], [0; 2], "the last column and row stay");
     }
 
     // ---- T-33-001: flat-fill triangle rasterizer ----

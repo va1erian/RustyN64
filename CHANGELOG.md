@@ -8,6 +8,11 @@ All notable changes to RustyN64 are documented here. The format is based on
 
 ### Fixed
 
+- **A textured rectangle outside COPY mode drew nothing useful.** `Texture Rectangle` and
+  its `Flip` were always taken for a copy of 16-bit texels, whatever the cycle type. In 1-
+  and 2-cycle mode they now go the way of a triangle with upright edges: all texel formats,
+  the combiner, the blender and the coverage. After parallel-rdp's `op_texture_rectangle`.
+
 - **Microcode never saw how far the RDP is.** `MFC0` of `c8`–`c15` returned what the RSP
   itself had written there last: `DP_CURRENT` stayed 0 and `DP_STATUS` never changed, so a
   program that waits for the RDP to finish a buffer of commands waited for ever. The Bus now

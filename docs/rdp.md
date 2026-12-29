@@ -325,6 +325,12 @@ pointer) and passes it to `dispatch`, so a handler can read its later words
   `0,1,2,3,2,3,4,5`, not the naive `0,0,1,1,2,2,3,3`. The raw 16-bit texel is copied verbatim
   into the color image, clipped to the scissor.
 
+- **In 1- and 2-cycle mode** both commands go the way of a triangle (`draw_primitive`): the
+  edges are upright, `S`/`T` start at the upper left corner, `S` goes `DsDx` a column and `T`
+  goes `DtDy` a row, and `Flip` swaps those. So every texel format, the combiner, the blender
+  and the coverage work, and the lower right bound is not part of it. Matched to parallel-rdp
+  `CommandProcessor::op_texture_rectangle` and `op_texture_rectangle_flip`.
+
 Provenance: the command encoding, copy pipeline, and wrap order are cross-verified against
 the N64brew wiki and ParaLLEl-RDP (MIT). Validated by a **round-trip identity** test — a
 `Load Tile` texture blitted back by `Texture Rectangle` reproduces the source byte-for-byte
@@ -333,8 +339,8 @@ the N64brew wiki and ParaLLEl-RDP (MIT). Validated by a **round-trip identity** 
 vectors against Angrylion.
 
 Scope (**open residual R-8**): the 16-bit tile → 16-bit color image path is wired, including
-the 4-pixels-per-cycle non-1:1 selection. `Texture Rectangle Flip` (0x25), the 8/32-bit and TLUT
-copy paths, and the copy alpha-compare are deferred to the Sprint-3 fuzz; an
+the 4-pixels-per-cycle non-1:1 selection. In copy mode `Texture Rectangle Flip` (0x25), the
+8/32-bit and TLUT copy paths, and the copy alpha-compare are deferred to the Sprint-3 fuzz; an
 unsupported configuration draws nothing. The oracle count stays **93** — the n64-systemtest
 categories that exercise rendered output need the full 1-/2-cycle pipeline (Sprint 3).
 
