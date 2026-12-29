@@ -25,6 +25,11 @@ All notable changes to RustyN64 are documented here. The format is based on
 
 ### Fixed
 
+- **A palette loaded with a tile of 8- or 16-bit texels looked right.** The hardware then
+  leaves gaps between the entries, so that a program with this mistake shows most texels in
+  wrong colors or not at all. `Load TLUT` now does so too, after parallel-rdp's
+  `update_tmem_lut`.
+
 - **Opaque pixels had no fog, and nothing without a depth was ever blended.** The blender
   was left out unless the depth test had turned blending on. The hardware always runs it:
   without blending only its last cycle lets `P` through. So what the first of two cycles

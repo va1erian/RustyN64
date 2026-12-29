@@ -3991,6 +3991,11 @@ impl Rdp {
     /// adjacent `u16` slots — so entry `i` occupies 8 bytes at TMEM byte
     /// `tmem_addr*8 + i*8`. The count is inclusive (`(SH>>2) − (SL>>2) + 1`).
     ///
+    /// That is with a tile of 4-bit texels. With 8 or 16 bits the entries come two or
+    /// four times as far apart, and what lies between them stays as it was
+    /// (ParaLLEl-RDP `shaders/tmem_update.comp`, `update_tmem_lut`). 32 bits are not
+    /// supported there, and are taken like 16 here.
+    ///
     /// The destination is wherever the tile's `tmem_addr` points; a correct
     /// program sets it into the upper 2 KiB (byte >= 0x800), aligned to 128 bytes
     /// (N64brew *…/Commands* §Load TLUT). That is a **programmer requirement, not
@@ -4007,12 +4012,13 @@ impl Rdp {
         }
         let count = sh - sl + 1;
         let tmem_base = u32::from(self.tiles[index].tmem_addr) * 8;
+        let stride = 8 << u32::from(self.tiles[index].size).min(2);
         let src_base = self.tex_image_addr.wrapping_add(sl * 2); // 16-bit source
         for i in 0..count {
             let src = src_base.wrapping_add(i * 2);
             let hi_b = bus.rdram_read(src);
             let lo_b = bus.rdram_read(src.wrapping_add(1));
-            let dst = tmem_base + i * 8;
+            let dst = tmem_base + i * stride;
             for k in 0..4u32 {
                 let slot = (dst + k * 2) as usize;
                 self.tmem_write(slot, hi_b);
@@ -5509,6 +5515,28 @@ mod tests {
         assert_eq!(rdp.tmem_byte(0x809), 0xC1);
         assert_eq!(rdp.tmem_byte(0x80E), 0x07, "entry1 4th copy");
         assert_eq!(rdp.tiles[0].sh, 4, "Load TLUT latches the tile size");
+    }
+
+    /// **The size of the tile says how far apart the entries of a palette come.** Only
+    /// 4-bit texels give the one that the sampler reads.
+    #[test]
+    fn load_tlut_spreads_entries_by_the_size_of_the_tile() {
+        let mut mem = alloc::vec![0u8; 0x200];
+        mem[0x100..0x104].copy_from_slice(&[0xF8, 0x01, 0x07, 0xC1]);
+        let bus = SliceBus {
+            mem,
+            dp_raised: false,
+        };
+        for (size, second) in [(0, 0x808), (1, 0x810), (2, 0x820)] {
+            let mut rdp = Rdp::new();
+            rdp.tiles[0].tmem_addr = 0x100;
+            rdp.tiles[0].size = size;
+            rdp.tex_image_addr = 0x100;
+            rdp.load_tlut(0x0000_0000, 0x0000_4000, &bus);
+            let written = (0x800..0x840).filter(|at| rdp.tmem_byte(*at) != 0);
+            let expected = (0x800..0x808).chain(second..second + 8);
+            assert!(written.eq(expected), "tiles of size {size}");
+        }
     }
 
     /// **`fetch_texel` never debug-panics on oversized coordinates.** An

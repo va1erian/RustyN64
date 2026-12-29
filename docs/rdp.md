@@ -356,6 +356,8 @@ matched to the ParaLLEl-RDP read layout (`texture.h`, MIT).
   "upper half, 128-byte aligned" rule is a **programmer requirement**, not a hardware
   rejection (the sampler reads the palette from the upper half, so a misplaced TLUT is
   simply not found). Enforcing a rejection would invent behavior, so it is not done.
+  Entries come 8 bytes apart with a tile of 4-bit texels, 16 with 8 bits and 32 with 16 bits
+  (parallel-rdp, `update_tmem_lut`), while the sampler always reads them 8 bytes apart.
 - **`fetch_texel(tile, s, t) -> [u8; 4]`** decodes RGBA16 (5551, 5→8 replication),
   RGBA32 (from the split TMEM: R,G low half, B,A high half), IA16/IA8/IA4, I8/I4 (alpha =
   intensity), and CI8/CI4 through the TLUT (CI4 folds `tile.palette` in as the high nibble
