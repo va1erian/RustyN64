@@ -2688,11 +2688,10 @@ impl Rdp {
             } else if has_color {
                 // The no-Z path (a triangle with no z-suffix): the combiner color.
                 // In 1-/2-cycle mode each pixel's sub-pixel coverage gates the write
-                // and is stored in the pixel alpha (the AA/`cvg_dest` write-back); the
-                // memory-read blender still lives only on the depth path (R-9/R-11).
+                // and is stored in the pixel alpha (the AA/`cvg_dest` write-back).
                 #[allow(clippy::cast_sign_loss, reason = "x >= 0 within a clipped span")]
                 for x in x0..=x1 {
-                    let (mut color, _shade_alpha) = self.combined_color(
+                    let (mut color, shade_alpha) = self.combined_color(
                         shade_setup.as_ref(),
                         tex_setup.as_ref(),
                         base_tile,
@@ -2707,6 +2706,10 @@ impl Rdp {
                     if !self.alpha_compare_passes(color[3]) {
                         continue;
                     }
+                    // Without a depth there is nothing that could turn it on but this.
+                    let blend_en = self.other_modes.force_blend;
+                    let at = [row_addr, x as u32, bpp];
+                    self.blend_pixel(&mut color, shade_alpha, blend_en, at, bus);
                     // `stored_cvg` is `Some` only on the sub-pixel path, because
                     // only there is `color[3]` a coverage value rather than the
                     // combiner's alpha. Writing the hidden plane from a combiner
@@ -3343,26 +3346,13 @@ impl Rdp {
                     if !self.alpha_compare_passes(color[3]) {
                         continue;
                     }
-                    // The blender runs only when the depth test enabled it (translucent /
-                    // AA-edge pixels); an opaque pixel keeps the combiner color, matching
-                    // the reference's `!blend_en` fast-path. The full opaque-alpha fast path
-                    // and coverage-driven alpha are R-11.
-                    if dr.blend_en {
-                        let memory = Self::read_pixel(row_addr, xu, bpp, bus);
-                        let rgb = self.blend(BlendInputs {
-                            pixel: color,
-                            memory,
-                            blend_color: unpack_rgba(self.blend_color),
-                            fog: unpack_rgba(self.fog_color),
-                            // The blender's shade-alpha mux input (`A`-select 2) is the
-                            // interpolated shade alpha, independent of the combiner output
-                            // alpha (`A`-select 0, carried in `pixel[3]`).
-                            shade_alpha,
-                        });
-                        // The blender produces RGB only; the alpha byte keeps the combiner
-                        // output alpha unless sub-pixel coverage overrides it below.
-                        color = [rgb[0], rgb[1], rgb[2], color[3]];
-                    }
+                    self.blend_pixel(
+                        &mut color,
+                        shade_alpha,
+                        dr.blend_en,
+                        [row_addr, xu, bpp],
+                        bus,
+                    );
                     // Store the sub-pixel coverage in the pixel alpha (1-/2-cycle mode).
                     if let Some(c) = pixel_cov {
                         color[3] = c << 5;
@@ -3547,9 +3537,7 @@ impl Rdp {
     /// re-masks (`blender.h:142`), so an over-range blend wraps exactly as hardware
     /// does — software is expected to keep `a0 + a1 + 1 ≈ 32`.
     ///
-    /// The final-cycle early-return fast paths (opaque passthrough, `color_on_cvg`),
-    /// the anti-aliased divider path, alpha-compare, dither, and Z are **open
-    /// residual R-11**; `blend_cycle` always takes the no-divide branch for now.
+    /// `color_on_cvg` and the anti-aliased divider path are **open residual R-11**; `blend_cycle` always takes the no-divide branch for now.
     #[must_use]
     pub fn blend_cycle(cycle: BlendCycle, inp: &BlendInputs) -> [u8; 3] {
         let p = blend_rgb_input(cycle.p, inp);
@@ -3563,6 +3551,47 @@ impl Rdp {
             *o = ((blended >> 5) & 0xFF) as u8;
         }
         out
+    }
+
+    /// Run the color of a pixel through the blender, whose place is given by the address of
+    /// its row, `x` and the bytes of a pixel. FILL and COPY mode go around it.
+    ///
+    /// The blender always runs: without `blend_en` it is only its **last** cycle that lets
+    /// `P` through as it is. So the fog that a first cycle mixes in is also on opaque pixels.
+    fn blend_pixel<B: VideoBus>(
+        &self,
+        color: &mut [u8; 4],
+        shade_alpha: u8,
+        blend_en: bool,
+        [row_addr, x, bpp]: [u32; 3],
+        bus: &B,
+    ) {
+        if self.other_modes.cycle_type >= CYCLE_TYPE_COPY {
+            return;
+        }
+        let inputs = BlendInputs {
+            pixel: *color,
+            memory: Self::read_pixel(row_addr, x, bpp, bus),
+            blend_color: unpack_rgba(self.blend_color),
+            fog: unpack_rgba(self.fog_color),
+            // The blender's shade-alpha mux input (`A`-select 2) is the interpolated shade
+            // alpha, independent of the combiner output alpha (`A`-select 0).
+            shade_alpha,
+        };
+        // The blender makes no alpha: that stays the one of the combiner.
+        color[..3].copy_from_slice(&self.blend(inputs, blend_en));
+    }
+
+    /// The last cycle of the blender. It lets `P` through if nothing is to be blended, and
+    /// if a pixel that is not clear at all is weighed by its own alpha (parallel-rdp
+    /// `shaders/blender.h`, `final_cycle`).
+    fn blend_last(cycle: BlendCycle, inp: &BlendInputs, blend_en: bool) -> [u8; 3] {
+        let is_opaque = cycle.a == 0 && cycle.b == 0 && inp.pixel[3] == 0xFF;
+        if blend_en && !is_opaque {
+            Self::blend_cycle(cycle, inp)
+        } else {
+            blend_rgb_input(cycle.p, inp)
+        }
     }
 
     /// Evaluate the whole blender for a pixel: blend cycle 0 alone in 1-cycle
@@ -3582,15 +3611,15 @@ impl Rdp {
     /// fabricated Copy/Fill result, because the honest contract is "not called", not
     /// "called and returns something"; for cycle type 0 it correctly runs cycle 0 once.
     #[must_use]
-    pub fn blend(&self, mut inp: BlendInputs) -> [u8; 3] {
+    pub fn blend(&self, mut inp: BlendInputs, blend_en: bool) -> [u8; 3] {
         if self.other_modes.cycle_type == 1 {
             let rgb0 = Self::blend_cycle(self.other_modes.blend[0], &inp);
             inp.pixel[0] = rgb0[0];
             inp.pixel[1] = rgb0[1];
             inp.pixel[2] = rgb0[2];
-            return Self::blend_cycle(self.other_modes.blend[1], &inp);
+            return Self::blend_last(self.other_modes.blend[1], &inp, blend_en);
         }
-        Self::blend_cycle(self.other_modes.blend[0], &inp)
+        Self::blend_last(self.other_modes.blend[0], &inp, blend_en)
     }
 
     /// The per-pixel depth test and coverage/blend derivation — a faithful port of
@@ -6607,7 +6636,41 @@ mod tests {
             Rdp::blend_cycle(rdp.other_modes.blend[0], &inp),
             [93, 93, 93]
         );
-        assert_eq!(rdp.blend(inp), [90, 90, 90], "2-cycle chains forward");
+        assert_eq!(rdp.blend(inp, true), [90, 90, 90], "2-cycle chains forward");
+    }
+
+    /// Fog is mixed in by the first cycle, also where nothing is blended with the memory:
+    /// then the second one lets its `P` through as it is.
+    #[test]
+    fn an_opaque_pixel_has_fog() {
+        let mut rdp = Rdp::new();
+        rdp.other_modes.cycle_type = CYCLE_TYPE_2CYCLE;
+        // The pixel by the alpha of the shade, and the fog by the rest.
+        rdp.other_modes.blend[0] = BlendCycle {
+            p: 0,
+            a: 2,
+            m: 3,
+            b: 0,
+        };
+        rdp.other_modes.blend[1] = BlendCycle {
+            p: 0,
+            a: 0,
+            m: 1,
+            b: 0,
+        };
+        let inputs = BlendInputs {
+            pixel: [200, 0, 0, 0x80],
+            memory: [0, 255, 0, 0],
+            fog: [0, 0, 200, 0xFF],
+            shade_alpha: 0x80,
+            ..BlendInputs::default()
+        };
+        assert_eq!(rdp.blend(inputs, false), [100, 0, 100], "half of it is fog");
+        assert_ne!(
+            rdp.blend(inputs, true)[1],
+            0,
+            "the memory only if it blends"
+        );
     }
 
     /// **The `B = 1 − A` select complements the *resolved* `A`, not pixel alpha.**

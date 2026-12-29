@@ -8,6 +8,12 @@ All notable changes to RustyN64 are documented here. The format is based on
 
 ### Fixed
 
+- **Opaque pixels had no fog, and nothing without a depth was ever blended.** The blender
+  was left out unless the depth test had turned blending on. The hardware always runs it:
+  without blending only its last cycle lets `P` through. So what the first of two cycles
+  mixes in, which is where fog comes, was missing. Primitives without a depth now go through
+  the blender too, and `force_blend` turns it on for them. After parallel-rdp `blender.h`.
+
 - **A textured rectangle outside COPY mode drew nothing useful.** `Texture Rectangle` and
   its `Flip` were always taken for a copy of 16-bit texels, whatever the cycle type. In 1-
   and 2-cycle mode they now go the way of a triangle with upright edges: all texel formats,

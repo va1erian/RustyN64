@@ -483,6 +483,11 @@ bits. It runs on both the no-Z and depth pixel paths in 1-/2-cycle mode (FILL/CO
 combiner and do not dither), and is validated byte-for-byte against Angrylion by the `dither_tri_32`
 conformance vector. Noise dither (mode 2) reads the magic cell for now (**R-10** — no noise source).
 
+**The blender runs for every pixel** of a 1- or 2-cycle primitive, with or without a depth
+(`blend_pixel`). Where the depth test does not turn blending on, only the last cycle is left
+out: it lets `P` through, as it does for a pixel of full alpha that is weighed by its own
+alpha (parallel-rdp `blender.h`, `final_cycle`). So fog from a first cycle is on opaque pixels.
+
 Scope (**open residual R-11 / R-9**): the anti-aliased-edge divider LUT, the memory-alpha
 interpenetrating-Z blend-shift path, the `color_on_cvg` divide interaction,
 and the coverage write-back remain decoded-but-unused — they need the sub-pixel coverage
